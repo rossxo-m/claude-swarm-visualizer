@@ -1,0 +1,9 @@
+.claude-plugin/types/
+node_modules/
+*.log
+__pycache__/
+.claude/
+.claude-work/
+worktrees/
+*.agent-output
+*.claude-output

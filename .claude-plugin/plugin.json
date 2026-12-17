@@ -1,0 +1,26 @@
+{
+  "name": "swarm-visualizer",
+  "version": "0.5.0",
+  "author": { "name": "rossxo-m" },
+  "description": "Watch agents and tool calls in a live Claude Code pane. Replay indexed sessions and explore activity across projects.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "open": {
+      "type": "string",
+      "title": "Open the Swarm pane",
+      "description": "always opens the pane when a chat starts; agents opens it when the chat starts its first agent; command leaves it shut until you type /swarm or pick Open Swarm pane from the right-click menu.",
+      "default": "always",
+      "options": [
+        "always",
+        "agents",
+        "command"
+      ]
+    },
+    "controlCenter": {
+      "type": "string",
+      "title": "ControlCenter address",
+      "description": "Optional loopback HTTP(S) origin. When enabled, the pane links to the local dashboard and writes a session ID and timestamp to ~/.controlcenter/swarm/selection.json if ~/.controlcenter exists.",
+      "default": "off"
+    }
+  }
+}

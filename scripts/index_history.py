@@ -1,0 +1,3011 @@
+#!/usr/bin/env python3
+"""Condense local agent transcripts into small swarm-replay files.
+
+Reads, on this machine:
+
+  ~/.claude*/projects/<project>/<session>.jsonl
+                          Claude Code transcripts in every account folder
+                          (~/.claude, ~/.claude-<account>), each with its
+                          subagent transcripts. Folders that point at the
+                          same place are read once.
+  claude-code-sessions    the Claude desktop app's record of each chat (its
+                          title, and the chat that started or forked it):
+                          ~/Library/Application Support/Claude*/ on macOS,
+                          %APPDATA%/Claude*/ on Windows.
+  ~/.codex*/sessions, archived_sessions
+                          Codex rollouts. A chat is a root thread; the
+                          threads it spawned (sub-agents, recursively) are
+                          agents in its replay; an auto-review thread is one
+                          'auto_review' event on the thread it reviewed.
+                          state_5.sqlite gives titles and the spawn tree; it
+                          is opened read-only, and when it is missing or
+                          locked the rollout headers are used instead.
+  ~/.gemini/antigravity, ~/.gemini/antigravity-cli
+                          Antigravity summaries and conversation databases
+  ~/.cursor/projects      Cursor agent transcripts and subagent files
+
+and, with --remote <ssh-host> (repeatable) or "remotes" in the output
+folder's config.json, runs this same script on each of those machines over
+ssh in --local-only mode, pulls what changed of its index into
+remote/<host>/ and merges it. A remote that fails keeps its last copy.
+
+Writes under the output folder (~/.claude/swarm-visualizer):
+
+  sessions.json           one summary row per chat, newest first, plus the
+                          machines it covers ("hosts")
+  replay/<chat>.json      that chat's agents and tool calls on a timeline
+  cache.json              what was read last time, so unchanged chats are
+                          skipped and unchanged desktop records, rollout
+                          headers and replay folders are not read again
+  remote/<host>/          the last copy pulled from each remote, and
+                          health.json: its failed pulls in a row
+
+Standard library only, and runs on macOS, Linux and Windows. Sources are only
+read. Nothing is sent anywhere except the ssh runs named above.
+"""
+import calendar
+import datetime
+import glob
+import io
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+try:
+    from urllib.request import pathname2url
+except ImportError:  # pragma: no cover
+    pathname2url = None
+
+VERSION = 15
+MAX_EVENTS = 6000
+TS_RE = re.compile(rb'"timestamp":"([0-9T:\.\-]+)Z"')
+SKIP_PREFIXES = (b'{"type":"api-request', b'{"type":"queue-operation', b'{"type":"file-history',
+                 b'{"type":"atis-latch', b'{"type":"bridge-session', b'{"type":"tools-used')
+IS_WINDOWS = os.name == 'nt'
+HOST = (socket.gethostname() or 'localhost').split('.')[0]
+UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+SAFE_ID = re.compile(r'^[A-Za-z0-9_-]+$')
+REMOTE_BUDGET = 240.0
+# After a failed pull a remote is left alone for a while, doubling with each
+# failure in a row: a dead machine cost every full run the whole budget.
+BACKOFF_FIRST = 5 * 60.0
+BACKOFF_MOST = 30 * 60.0
+
+
+def ts_ms(text):
+    """ISO-8601 UTC text to epoch milliseconds, or None."""
+    try:
+        if text.endswith('Z'):
+            text = text[:-1]
+        head, _, frac = text.partition('.')
+        frac = (frac + '000')[:3]
+        return calendar.timegm(time.strptime(head, '%Y-%m-%dT%H:%M:%S')) * 1000 + int(frac)
+    except Exception:
+        return None
+
+
+MENTION_RE = re.compile(r'@"[^"]*"|@\S+|\[Image[^\]]*\]|<[^>]{1,80}>')
+
+
+def clean_title(text):
+    """A first prompt as a title: file mentions and markup dropped."""
+    text = ' '.join(MENTION_RE.sub(' ', text or '').split())
+    return text if len(text) >= 3 else ''
+
+
+def local_day(ms):
+    """Days since 1970-01-01 of the local calendar date that holds `ms`."""
+    return datetime.date.fromtimestamp(ms / 1000).toordinal() - 719163
+
+
+def clip(text, n):
+    text = ' '.join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + '\u2026'
+
+
+def base_name(path):
+    path = str(path).replace('\\', '/').rstrip('/')
+    if path.startswith('file://'):
+        path = path[7:]
+    return path.rsplit('/', 1)[-1] or path
+
+
+def detail_of(name, inp):
+    """A few words on what a tool call was about; never its payload."""
+    if not isinstance(inp, dict):
+        return ''
+    for key in ('description', 'file_path', 'path', 'pattern', 'query', 'url', 'skill', 'subject'):
+        val = inp.get(key)
+        if isinstance(val, str) and val:
+            if key in ('file_path', 'path'):
+                val = base_name(val) or val
+            return clip(val, 48)
+    return ''
+
+
+def dir_of(name, inp):
+    """The folder a tool call names, as written; '' when it names none."""
+    if not isinstance(inp, dict):
+        return ''
+    for key in ('file_path', 'notebook_path', 'path'):
+        val = inp.get(key)
+        if isinstance(val, str) and val:
+            val = val.replace('\\', '/').rstrip('/')
+            last = val.rsplit('/', 1)[-1]
+            # A search may name a folder or a file; a dot marks a file.
+            if key == 'path' and '.' not in last.lstrip('.'):
+                return val
+            return val.rsplit('/', 1)[0] if '/' in val else ''
+    return ''
+
+
+AGENT_CLIS = {'codex': 'Codex CLI', 'claude': 'Claude CLI', 'gemini': 'Gemini CLI', 'aider': 'Aider',
+              'opencode': 'OpenCode', 'cursor-agent': 'Cursor agent'}
+# An agent's CLI in command position: first on the line or after a separator,
+# past any VAR=value and a runner such as npx. Housekeeping subcommands (a
+# version check, plugin or MCP setup) start no agent and are left out.
+CLI_RE = re.compile(
+    r'(?:^|[;&|(\n]\s*)(?:\w+=\S+\s+)*(?:(?:npx|bunx|exec|time|nohup|timeout\s+\S+)\s+(?:-\S+\s+)*)?'
+    r'(?:[\w~./\\:-]*[/\\])?(codex|claude|gemini|aider|opencode|cursor-agent)(?:\.cmd|\.exe)?\s+'
+    r'(?!(?:-v|-V|-h|--version|--help|plugin|plugins|mcp|config|doctor|update|upgrade|login|logout|completion|'
+    r'install|marketplace|features|auth|setup-token)\b)', re.I)
+
+
+def cli_of(name, command):
+    """'@<agent>' when a tool call hands work to another agent, else ''."""
+    low = str(name).lower()
+    if low.startswith('mcp__'):
+        server = low.split('__')[1] if low.count('__') >= 2 else ''
+        # Codex's own connectors (codex_apps) are no other agent.
+        if re.match(r'^codex(?:[-_](?:cli|mcp))?$', server):
+            return '@Codex'
+        if 'agentbus' in server:
+            return '@Agent bus'
+        return ''
+    if not isinstance(command, str) or not command:
+        return ''
+    if 'codex-companion' in command:
+        return '@Codex CLI'
+    m = CLI_RE.search(command[:4000])
+    return '@' + AGENT_CLIS[m.group(1).lower()] if m else ''
+
+
+HOME_RE = re.compile(r'^(?:/Users/[^/]+|/home/[^/]+|[A-Za-z]:/Users/[^/]+)(/.*)?$')
+TREE_TAIL_RE = re.compile(r'/(?:\.claude/)?_?worktrees/[^/]+(/.*)?$')
+
+
+def place_of(raw, cwd):
+    """A short name for the folder a tool call worked in, seen from the chat's own folder."""
+    if not raw:
+        return ''
+    if raw.startswith('@'):
+        return clip(raw, 28)
+
+    def norm(path):
+        path = str(path).replace('\\', '/').rstrip('/')
+        if path.startswith('file://'):
+            path = path[7:]
+        return path[4:] if path.startswith('//?/') else path
+
+    def lead(rest):
+        parts = [part for part in rest.split('/') if part and part != '.']
+        return clip('/'.join(parts[:2]), 28)
+
+    path, root = norm(raw), norm(cwd or '')
+    low = path.lower()
+    # A worktree stands for the project it was cut from.
+    tree = TREE_TAIL_RE.search(path)
+    if tree:
+        return lead(tree.group(1) or '') or '.'
+    if root and low == root.lower():
+        return '.'
+    if root and low.startswith(root.lower() + '/'):
+        return lead(path[len(root) + 1:]) or '.'
+    if '/scratch-workspaces/' in path or CODEX_SCRATCH_RE.search(path) or TEMP_RE.search(path):
+        return 'Scratch'
+    if not path.startswith('/') and not re.match(r'^[A-Za-z]:/', path):
+        rel = lead(path) or '.'
+        # '@' is kept for another agent's name: a scoped package's folder gets './'.
+        return './' + rel if rel.startswith('@') else rel
+    home = HOME_RE.match(path)
+    if home:
+        rest = lead(home.group(1) or '')
+        return clip('~/' + rest, 28) if rest else '~'
+    return clip('/'.join(path.split('/')[-2:]), 28)
+
+
+CODEX_SCRATCH_RE = re.compile(r'/Documents/Codex/\d{4}-\d{2}-\d{2}(/|$)')
+WORKTREE_RE = re.compile(r'/([^/]+)/(?:\.claude/)?(?:worktrees|wt)/[^/]+')
+TEMP_RE = re.compile(r'^/(private/)?(var/folders|tmp)/|/AppData/Local/Temp(/|$)')
+HOME_ONLY_RE = re.compile(r'^(?:/Users|/home|[A-Za-z]:/Users)/([^/]+)$')
+CWD_RE = re.compile(rb'"cwd":"((?:[^"\\]|\\.)*)"')
+
+
+DATE_DIR_RE = re.compile(r'^\d{4}-?\d\d-?\d\d(?:T\d{4,6})?$')
+HOME_CLAUDE_RE = re.compile(r'^(?:/Users|/home|[A-Za-z]:/Users)/[^/]+/\.claude(?:-[^/]+)?(?:/|$)')
+GITBASH_RE = re.compile(r'^/([A-Za-z])(/Users/.*)$')
+
+
+def norm_dir(path):
+    """A folder path with forward slashes, no trailing one, and its drive
+    letter back where Git Bash wrote '/c/Users/...'."""
+    path = str(path or '').replace('\\', '/')
+    if path.startswith('//?/'):
+        path = path[4:]
+    bash = GITBASH_RE.match(path)
+    if bash:
+        path = bash.group(1).upper() + ':' + bash.group(2)
+    return path.rstrip('/') or path[:1]
+
+
+def no_project(cwd):
+    """A folder that is nobody's project: a drive root, a scratch folder, a home."""
+    return bool(re.match(r'^(?:[A-Za-z]:)?/*$', cwd) or '/scratch-workspaces/' in cwd
+                or CODEX_SCRATCH_RE.search(cwd) or TEMP_RE.search(cwd) or HOME_ONLY_RE.match(cwd))
+
+
+def settled_cwd(first, seen):
+    """The folder a chat belongs to. Where it began, unless that is nobody's
+    project (the apps start a chat in a scratch folder, a terminal in the home)
+    and it moved on: then the folder most of its records were written in, taken
+    at the first folder it reached on the way there, so a `cd` into a
+    subfolder does not rename the project. `seen` is {cwd: records}, in the
+    order the folders were first seen."""
+    if not first or not no_project(norm_dir(first)):
+        return first
+    totals, spelt = {}, {}
+    for raw, n in seen.items():
+        cwd = norm_dir(raw)
+        if no_project(cwd):
+            continue
+        totals[cwd] = totals.get(cwd, 0) + n
+        spelt.setdefault(cwd, raw)
+    if not totals:
+        return first
+    most = max(totals, key=totals.get)
+    for cwd in totals:
+        if most == cwd or most.lower().startswith(cwd.lower() + '/'):
+            return spelt[cwd]
+    return spelt[most]
+
+
+def one_spelling(rows):
+    """One folder spelt two ways (ExampleApp, exampleapp) is one project:
+    every row takes the spelling most rows use, capitals winning a tie."""
+    counts = {}
+    for row in rows:
+        name = row.get('project') or ''
+        by = counts.setdefault(name.lower(), {})
+        by[name] = by.get(name, 0) + 1
+    for row in rows:
+        by = counts[(row.get('project') or '').lower()]
+        if len(by) > 1:
+            row['project'] = max(by, key=lambda name: (by[name], name != name.lower(), name))
+
+
+def homeless(project):
+    return project == 'No folder' or project.startswith('Home (')
+
+
+def adopt_projects(rows, cwds):
+    """A chat with no project of its own takes the project of the chat it
+    belongs to: the one that started it, or the one whose scratch folder it ran
+    in (a Codex run launched from a desktop chat that later moved to a project).
+    `cwds` is {row id: its replay's folder}."""
+    owner = {}
+    for row in rows:
+        if row.get('began') and not homeless(row.get('project') or ''):
+            owner[row['began'].lower()] = row['project']
+    by_id = {row['id']: row for row in rows}
+    for _ in range(4):   # a chat started by a chat started by a chat
+        moved = False
+        for row in rows:
+            if not homeless(row.get('project') or ''):
+                continue
+            parent = by_id.get(row.get('parent') or '')
+            got = parent.get('project') if parent else None
+            if not got or homeless(got):
+                got, path = None, norm_dir(cwds.get(row['id']) or '').lower()
+                while owner and '/scratch-workspaces/' in path + '/' and not got:
+                    got = owner.get(path)
+                    path = path.rpartition('/')[0]
+            if got and not homeless(got):
+                row['project'] = got
+                moved = True
+        if not moved:
+            break
+
+
+def project_of(cwd, folder):
+    if cwd:
+        cwd = norm_dir(cwd)
+        # The filesystem root itself ('/', 'C:/') is no project.
+        if re.match(r'^(?:[A-Za-z]:)?/*$', cwd):
+            return 'No folder'
+        # Both apps give a chat started without a project a scratch folder.
+        if '/scratch-workspaces/' in cwd or CODEX_SCRATCH_RE.search(cwd) or TEMP_RE.search(cwd):
+            return 'No folder'
+        # A chat started in a home folder itself is the home, named so it never
+        # reads as a project (or as "No folder") on the history map.
+        home = HOME_ONLY_RE.match(cwd.rstrip('/'))
+        if home:
+            return 'Home (%s)' % clip(home.group(1), 30)
+        # A worktree belongs to the repository it was cut from.
+        tree = WORKTREE_RE.search(cwd)
+        if tree:
+            return clip(tree.group(1), 40)
+        # Claude's own folder under a home is one place, whichever part of it.
+        if HOME_CLAUDE_RE.match(cwd):
+            return '.claude'
+        # A run folder named by its date (routines/<name>/runs/20261106T090005)
+        # belongs to what ran in it.
+        parts = [p for p in cwd.rstrip('/').split('/') if p]
+        while len(parts) > 1 and (DATE_DIR_RE.match(parts[-1]) or parts[-1] in ('runs', 'run')):
+            parts.pop()
+        base = parts[-1] if parts else ''
+        # A folder named for the one it sits in (ExampleApp/exampleapp,
+        # ExampleApp/exampleapp-web) is that project, not one of its own.
+        # A home is no project to be named for.
+        above = ('/' if cwd.startswith('/') else '') + '/'.join(parts[:-1])
+        if len(parts) > 1 and not HOME_ONLY_RE.match(above):
+            up = parts[-2]
+            if base.lower() == up.lower() or base.lower().startswith(up.lower() + '-'):
+                base = up
+        if '/_worktrees/' in cwd or '/worktrees/' in cwd:
+            return clip(base, 40)
+        return clip(base or cwd, 40)
+    return clip(folder.lstrip('-').split('-')[-1] or folder, 40)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json(path, data):
+    # Per process: two runs at once (the pane and a timer) must not share one.
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(data, fh, separators=(',', ':'))
+    # Windows refuses to replace a file another process holds open (the pane
+    # reading a replay, a virus scan): wait it out briefly before giving up.
+    for attempt in range(8):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def say(text):
+    """A note on stderr that cannot fail on a narrow console encoding."""
+    try:
+        sys.stderr.write(text.encode('ascii', 'replace').decode('ascii') + '\n')
+    except Exception:
+        pass
+
+
+def account_of(name, prefix):
+    """'.claude' -> 'default', '.claude-team' -> 'team'."""
+    return name[len(prefix) + 1:] if name.startswith(prefix + '-') else 'default'
+
+
+# ---- What flows into and out of a chat ---------------------------------------
+#
+# Each is (ms, direction, kind, label): direction 0 came in, 1 went out.
+# Kinds: 'prompt' a person's message; 'queued' one typed while the chat was
+# busy; 'chat' a message from or to another chat, or a chat it started;
+# 'proposal' a chat it proposed that waits for the person to start it; 'doc'
+# a document (prose, a page, a picture); 'file' any other file.
+
+IN, OUT = 0, 1
+DOC_EXT = ('.md', '.markdown', '.mdx', '.txt', '.rtf', '.pdf', '.doc', '.docx', '.odt', '.pages', '.html', '.htm',
+           '.csv', '.tsv', '.xls', '.xlsx', '.numbers', '.ppt', '.pptx', '.key', '.png', '.jpg', '.jpeg', '.gif',
+           '.webp', '.heic', '.svg', '.mp4', '.mov', '.mp3', '.wav', '.ipynb')
+READ_TOOLS = ('Read', 'NotebookRead')
+WRITE_TOOLS = ('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
+START_TOOLS = ('mcp__ccd_session__start_session',)
+PEER_RE = re.compile(r'<cross-session-message[^>]*?from-name="([^"]{1,80})"')
+IO_PEOPLE_CAP = 400   # prompts, queued messages, chats
+IO_FILES_CAP = 300    # distinct files and documents, each direction
+
+
+def file_kind(path):
+    return 'doc' if str(path).lower().endswith(DOC_EXT) else 'file'
+
+
+def chat_label(to):
+    """Another chat as the desktop app titles it, from a message's address."""
+    if to == '@parent':
+        return 'The chat that started this one'
+    sid = LOCAL.get(to) or (to if UUID_RE.match(str(to)) else '')
+    return clip((DESKTOP.get(sid) or {}).get('title') or 'Another chat', 60)
+
+
+def tool_io(name, inp):
+    """(direction, kind, label) for a Claude tool call that moves a chat or a file, else None."""
+    if not isinstance(inp, dict):
+        return None
+    if name in READ_TOOLS or name in WRITE_TOOLS:
+        path = inp.get('file_path') or inp.get('notebook_path')
+        if isinstance(path, str) and path:
+            return (IN if name in READ_TOOLS else OUT), file_kind(path), clip(base_name(path), 60)
+        return None
+    if name == 'Artifact' and inp.get('action') in (None, 'publish') and isinstance(inp.get('file_path'), str):
+        return OUT, 'doc', clip(base_name(inp['file_path']), 60)
+    if name in START_TOOLS:
+        waits = inp.get('initiation') in ('offer', 'own_initiative')
+        return OUT, ('proposal' if waits else 'chat'), clip(inp.get('title') or 'New chat', 60)
+    if name in SEND_TOOLS:
+        to = inp.get('to') or inp.get('session_id') or inp.get('sessionId')
+        if isinstance(to, str) and (to.startswith('local_') or to == '@parent' or UUID_RE.match(to)):
+            return OUT, 'chat', chat_label(to)
+    return None
+
+
+def finish_io(items, start):
+    """The replay's flow: people and chats as they came, each file once with a count."""
+    people, files, order = [], {}, []
+    for t, way, kind, label in sorted(items, key=lambda x: x[0]):
+        if t is None or not label:
+            continue
+        if kind in ('doc', 'file'):
+            key = (way, kind, label)
+            if key in files:
+                files[key][4] += 1
+            elif sum(1 for k in order if k[0] == way) < IO_FILES_CAP:
+                files[key] = [t - start, way, kind, label, 1]
+                order.append(key)
+        elif len(people) < IO_PEOPLE_CAP:
+            people.append([t - start, way, kind, label, 1])
+    return sorted(people + [files[k] for k in order], key=lambda x: x[0])
+
+
+def parents_first(main, rest, agents):
+    """Main, then each agent after the one that started it, by start time."""
+    rest = sorted(rest, key=lambda a: a.start)
+    order, placed = [main], {main.id}
+    while rest:
+        later = []
+        for a in rest:
+            if a.parent in placed or a.parent not in agents or agents[a.parent].start is None:
+                order.append(a)
+                placed.add(a.id)
+            else:
+                later.append(a)
+        if len(later) == len(rest):
+            order.extend(later)
+            break
+        rest = later
+    return order
+
+
+class Agent:
+    __slots__ = ('id', 'type', 'desc', 'model', 'start', 'end', 'tools', 'out', 'ctx',
+                 'tool_use_id', 'parent', 'seen_msgs', 'depth', 'first_prompt', 'status', 'effort')
+
+    def __init__(self, aid):
+        self.id = aid
+        self.type = ''
+        self.desc = ''
+        self.model = ''
+        # Reasoning effort: what its requests last carried, else what it was set to.
+        self.effort = None
+        self.start = None
+        self.end = None
+        self.tools = 0
+        self.out = 0
+        self.ctx = 0
+        self.tool_use_id = None
+        self.parent = None
+        self.seen_msgs = set()
+        self.depth = 0
+        self.first_prompt = ''
+        self.status = ''
+
+
+# ---- Claude Code ------------------------------------------------------------
+
+# The desktop app's own record of each chat: its id there, the transcript it
+# wrote, and the chat that started or forked it. Filled once per run.
+LOCAL = {}       # desktop id (local_...) -> transcript id
+DESKTOP = {}     # transcript id -> {'title', 'parent', 'fork'} with desktop ids
+SEND_TOOLS = ('SendMessage', 'mcp__ccd_session_mgmt__send_message', 'mcp__claude-code-remote__send_message')
+
+
+def desktop_roots(home):
+    if IS_WINDOWS:
+        base = os.environ.get('APPDATA') or os.path.join(home, 'AppData', 'Roaming')
+    elif sys.platform == 'darwin':
+        base = os.path.join(home, 'Library', 'Application Support')
+    else:
+        base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(home, '.config')
+    return sorted(glob.glob(os.path.join(base, 'Claude*', 'claude-code-sessions')))
+
+
+CONT_TITLE_RE = re.compile(r'^\s*(?:continue|continued|continuing|resume|resumed|hand ?off|pick up)\b', re.I)
+
+
+def account_label(account, names):
+    """A desktop account folder's name: config.json "accounts" (whole id or a
+    prefix) first, else 'acct-' and its first four characters."""
+    for key, name in names.items():
+        if isinstance(key, str) and isinstance(name, str) and key and account.startswith(key):
+            return clip(name, 40)
+    return 'acct-' + account[:4]
+
+
+def sidebar_of(config):
+    """Local chat id -> its sidebar section's name, from the desktop app's
+    preferences, and the chats pinned there. Each account and organization
+    has its own sections; the same name in two accounts is the same section
+    to the pane."""
+    prefs = ((config or {}).get('preferences') or {}).get('epitaxyPrefs') or {}
+    pinned = {x for x in prefs.get('starred-local-code-sessions') or [] if isinstance(x, str)}
+    pinned.update(x.split(':', 1)[1] for x in ((prefs.get('dframe-local-slice') or {}).get('pinnedOrder') or [])
+                  if isinstance(x, str) and x.startswith('code:'))
+    scopes = prefs.get('dframe-group-scopes')
+    out = {}
+    if not isinstance(scopes, dict):
+        return out, pinned
+    for scope in scopes.values():
+        if not isinstance(scope, dict):
+            continue
+        names = {g.get('id'): g.get('name') for g in scope.get('groups') or []
+                 if isinstance(g, dict) and isinstance(g.get('name'), str)}
+        for key, gid in (scope.get('assignments') or {}).items():
+            if isinstance(key, str) and ':' in key and names.get(gid):
+                out[key.split(':', 1)[1]] = clip(names[gid].strip(), 60)
+    return out, pinned
+
+
+def desktop_record(meta):
+    """What one desktop record says of its chat, or 0: its desktop and
+    transcript ids, title, starter and fork, whether it picks up its starter's
+    work, and the app's last word on it. Cached as is in cache.json."""
+    if not isinstance(meta, dict):
+        return 0
+    local_id, sid = meta.get('sessionId'), meta.get('cliSessionId')
+    if not (isinstance(local_id, str) and isinstance(sid, str)):
+        return 0
+    spawned = meta.get('spawnedFrom')
+    spawned = spawned if isinstance(spawned, dict) else {}
+    title = meta.get('title') if isinstance(meta.get('title'), str) else ''
+    rec = {
+        'local': local_id,
+        'sid': sid,
+        'title': title,
+        'parent': spawned.get('sessionId') or None,
+        'fork': meta.get('forkedFromSessionId') or None,
+        # Picks up the work of the chat that started it: a hand-off,
+        # or a chat started to continue another.
+        'handoff': bool(spawned.get('handOff')) or bool(spawned.get('sessionId') and (
+            CONT_TITLE_RE.match(title) or CONT_TITLE_RE.match(spawned.get('title') or ''))),
+    }
+    rec.update(desktop_state(meta))
+    if spawned.get('sideSession'):
+        rec['side'] = True
+    return rec
+
+
+def desktop_state(meta):
+    """The desktop app's last word on a chat: archived, or its status and what it needs."""
+    if meta.get('isArchived'):
+        return {'state': 'archived'}
+    summary = meta.get('postTurnSummary') if isinstance(meta.get('postTurnSummary'), dict) else {}
+    if not isinstance(summary.get('status_category'), str):
+        return {}
+    state = {'state': clip(summary['status_category'], 32)}
+    if summary.get('needs_action'):
+        state['needs'] = clip(str(summary['needs_action']), 120)
+    return state
+
+
+DESKTOP_KEEP = ('title', 'parent', 'fork', 'handoff', 'state', 'needs', 'side')
+
+
+def load_desktop(home, known=None, accounts=None):
+    """Fill LOCAL and DESKTOP; returns what was read, by path|size|mtime. The
+    records come to hundreds of MB and only the busy chats' change, so one
+    unchanged since `known` was made is taken from it unread. Account names,
+    sidebar sections and pins are not cached: they come from the path and the
+    app's config, read every run."""
+    accounts = accounts if isinstance(accounts, dict) else {}
+    known = known if isinstance(known, dict) else {}
+    used = {}
+    for root in desktop_roots(home):
+        sections, pinned = sidebar_of(read_json(os.path.join(os.path.dirname(root), 'claude_desktop_config.json'), {}))
+        for path in glob.glob(os.path.join(root, '*', '*', 'local_*.json')):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            key = '%s|%d|%d' % (path, st.st_size, st.st_mtime_ns)
+            rec = known.get(key)
+            # A record cached in another shape (an older index) is read again.
+            if rec != 0 and not isinstance(rec, dict):
+                rec = desktop_record(read_json(path))
+            used[key] = rec
+            if not isinstance(rec, dict):
+                continue
+            local_id, sid = rec['local'], rec['sid']
+            LOCAL[local_id] = sid
+            account = os.path.basename(os.path.dirname(os.path.dirname(path)))
+            entry = {k: rec[k] for k in DESKTOP_KEEP if k in rec}
+            entry['account'] = account_label(account, accounts)
+            if sections.get(local_id):
+                entry['section'] = sections[local_id]
+            if local_id in pinned:
+                entry['pinned'] = True
+            DESKTOP[sid] = entry
+    return used
+
+
+def resolve_target(sid, to):
+    """The chat a message was sent to, from the sender's view, or None."""
+    if not isinstance(to, str):
+        return None
+    if to in LOCAL:
+        return LOCAL[to]
+    if to == '@parent':
+        return LOCAL.get((DESKTOP.get(sid) or {}).get('parent') or '')
+    if UUID_RE.match(to):
+        return to
+    return None
+
+
+EFFORT_RE = re.compile(rb'"output_config":\{[^}]{0,200}?"effort":(?:"([a-z]{1,16})"|(\d{1,3}))')
+
+
+def sent_effort(raw, agent):
+    """The effort one request was sent with, kept on its agent; read from the
+    line's head with a regex, as there are hundreds of these lines a chat."""
+    if agent is None:
+        return
+    found = EFFORT_RE.search(raw, 0, 8192)
+    if found:
+        agent.effort = found.group(1).decode() if found.group(1) else int(found.group(2))
+
+
+def scan_file(path, default_agent, agents, events, owners, spawns, info):
+    """Fold one transcript file into the session's agents and events."""
+    try:
+        handle = open(path, 'rb')
+    except OSError:
+        return
+    with handle:
+        for raw in handle:
+            if raw.startswith(SKIP_PREFIXES):
+                if raw.startswith(b'{"type":"api-request"'):
+                    sent_effort(raw, agents.get(default_agent))
+                continue
+            if b'"type":"queued_command"' in raw[:400] and len(raw) < 60000:
+                # A message typed while the chat was busy, delivered into its running turn.
+                queued_message(raw, default_agent, info)
+                continue
+            is_assistant = b'"type":"assistant"' in raw
+            is_user = (not is_assistant) and b'"type":"user"' in raw
+            if is_assistant and len(raw) > BIG_LINE:
+                big_assistant_line(raw, default_agent, agents, events)
+                continue
+            if not (is_assistant or is_user):
+                if b'"customTitle"' in raw and len(raw) < 4000:
+                    try:
+                        info['title'] = json.loads(raw).get('customTitle') or info.get('title')
+                    except Exception:
+                        pass
+                continue
+            if is_user and len(raw) > 60000:
+                # A big tool result: only its time matters.
+                m = TS_RE.search(raw[-4000:]) or TS_RE.search(raw[:4000])
+                aid = default_agent
+                am = re.search(rb'"agentId":"([A-Za-z0-9_\-]+)"', raw[:600])
+                if am and b'"isSidechain":true' in raw[:600]:
+                    aid = am.group(1).decode()
+                if m:
+                    t = ts_ms(m.group(1).decode())
+                    ag = agents.get(aid)
+                    if ag is not None and t is not None:
+                        ag.end = max(ag.end or t, t)
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                continue
+            t = ts_ms(rec.get('timestamp') or '')
+            aid = default_agent
+            if rec.get('isSidechain') and rec.get('agentId'):
+                aid = rec['agentId']
+            ag = agents.get(aid)
+            if ag is None:
+                ag = agents[aid] = Agent(aid)
+            if t is not None:
+                ag.start = t if ag.start is None else min(ag.start, t)
+                ag.end = t if ag.end is None else max(ag.end, t)
+            if rec.get('cwd'):
+                if not info.get('cwd'):
+                    info['cwd'] = rec['cwd']
+                # Every folder the chat itself stood in, for settled_cwd.
+                if default_agent == 'main' and not rec.get('isSidechain'):
+                    seen = info.setdefault('cwds', {})
+                    seen[rec['cwd']] = seen.get(rec['cwd'], 0) + 1
+            msg = rec.get('message')
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get('content')
+            if is_user:
+                origin = rec.get('turnOrigin')
+                # A transcript from before origins were stamped: a plain string
+                # turn of the main loop is a person's. A peer's message is not.
+                human = origin == 'human' or (
+                    origin is None and aid == 'main' and isinstance(content, str) and not rec.get('isMeta'))
+                text = ''
+                has_image = False
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get('type') == 'image':
+                            has_image = True
+                        elif block.get('type') == 'text' and not text:
+                            text = block.get('text') or ''
+                if text and not ag.first_prompt and not text.startswith('<'):
+                    ag.first_prompt = clip(text, 160)
+                if aid == 'main' and human and text:
+                    note_refs(text, info)
+                if aid == 'main' and t is not None:
+                    user_turn_io(t, human, origin, text, has_image, info)
+                continue
+            model = msg.get('model')
+            if model and model != '<synthetic>':
+                ag.model = model
+            mid = msg.get('id')
+            usage = msg.get('usage')
+            if isinstance(usage, dict) and mid not in ag.seen_msgs:
+                ag.seen_msgs.add(mid)
+                ag.out += int(usage.get('output_tokens') or 0)
+                ctx = (int(usage.get('input_tokens') or 0) + int(usage.get('cache_read_input_tokens') or 0)
+                       + int(usage.get('cache_creation_input_tokens') or 0))
+                ag.ctx = max(ag.ctx, ctx)
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get('type') != 'tool_use':
+                        continue
+                    name = block.get('name') or '?'
+                    if name == 'SubagentHandback':
+                        continue
+                    ag.tools += 1
+                    tid = block.get('id')
+                    inp = block.get('input')
+                    if tid:
+                        owners[tid] = aid
+                        if name in ('Agent', 'Task') and isinstance(inp, dict):
+                            spawns[tid] = (inp.get('subagent_type') or '', inp.get('description') or '')
+                    if t is not None:
+                        events.append((t, aid, name, detail_of(name, inp),
+                                       cli_of(name, inp.get('command') if isinstance(inp, dict) else None)
+                                       or dir_of(name, inp) or rec.get('cwd') or ''))
+                        flow = tool_io(name, inp)
+                        if flow:
+                            info['io'].append((t,) + flow)
+                        if name in SEND_TOOLS and isinstance(inp, dict):
+                            to = inp.get('to') or inp.get('session_id') or inp.get('sessionId')
+                            if isinstance(to, str) and (to.startswith('local_') or to == '@parent'
+                                                        or UUID_RE.match(to)):
+                                info['sends'].append((t, aid, to))
+
+
+# Chat ids a person's first few prompts name: a chat picking up another's work
+# (a handoff file, a "Continue:" kickoff, a pasted session id) names the chat
+# it continues. Matched to known chats once every machine is merged.
+REF_RE = re.compile(r'(?<![0-9a-fA-F-])(local_)?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                    r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![0-9a-fA-F-])')
+REF_TURNS = 3
+REF_CAP = 12
+
+
+def note_refs(text, info):
+    turns = info.get('refTurns', 0)
+    if turns >= REF_TURNS:
+        return
+    info['refTurns'] = turns + 1
+    refs = info.setdefault('refs', [])
+    for m in REF_RE.finditer(text[:40000]):
+        ref = (m.group(1) or '') + m.group(2).lower()
+        if ref not in refs and len(refs) < REF_CAP:
+            refs.append(ref)
+
+
+def queued_message(raw, default_agent, info):
+    """A queued_command attachment: the person's message, waiting its turn."""
+    try:
+        att = json.loads(raw).get('attachment') or {}
+    except Exception:
+        return
+    if default_agent != 'main' or att.get('type') != 'queued_command':
+        return
+    t = ts_ms(att.get('timestamp') or '')
+    text = att.get('prompt')
+    kind = (att.get('origin') or {}).get('kind')
+    if t is None or not isinstance(text, str) or not text.strip():
+        return
+    if kind in (None, 'human'):
+        info['prompts'].append(t)
+        info['io'].append((t, IN, 'queued', clip(text, 70)))
+    elif kind == 'peer':
+        m = PEER_RE.search(text[:800])
+        info['io'].append((t, IN, 'chat', clip(m.group(1), 60) if m else 'Another chat'))
+
+
+def user_turn_io(t, human, origin, text, has_image, info):
+    """A main-loop user row: a person's prompt, or a message from another chat."""
+    if human:
+        info['prompts'].append(t)
+        if text and not text.startswith('<'):
+            info['io'].append((t, IN, 'prompt', clip(text, 70)))
+        if has_image:
+            info['io'].append((t, IN, 'doc', 'Pasted image'))
+    elif origin == 'peer' and text:
+        m = PEER_RE.search(text[:800])
+        if m:
+            info['io'].append((t, IN, 'chat', clip(m.group(1), 60)))
+
+
+TOOL_NAME_RE = re.compile(rb'"type":"tool_use","id":"[^"]{1,80}","name":"([^"]{1,80})"')
+
+
+def big_assistant_line(raw, default_agent, agents, events):
+    """A response too big to parse (a huge file written): its time and its tools' names."""
+    m = TS_RE.search(raw[-4000:]) or TS_RE.search(raw[:4000])
+    t = ts_ms(m.group(1).decode()) if m else None
+    aid = default_agent
+    am = re.search(rb'"agentId":"([A-Za-z0-9_\-]+)"', raw[:600])
+    if am and b'"isSidechain":true' in raw[:600]:
+        aid = am.group(1).decode()
+    ag = agents.get(aid)
+    if ag is None:
+        ag = agents[aid] = Agent(aid)
+    if t is None:
+        return
+    ag.start = t if ag.start is None else min(ag.start, t)
+    ag.end = t if ag.end is None else max(ag.end, t)
+    for nm in TOOL_NAME_RE.findall(raw):
+        name = nm.decode('utf-8', 'replace')
+        if name != 'SubagentHandback':
+            ag.tools += 1
+            events.append((t, aid, name, ''))
+
+
+def finish_replay(sid, title, cwd, folder, order, index, events, prompts, sends, tool, account, io=()):
+    """The replay and summary row shared by both tools.
+
+    `order` is the agents, main first and each child after its parent;
+    `index` maps an agent key to its place there; `events` hold
+    (ms, agent key, name, detail); `sends` hold (ms, agent key, chat id).
+    """
+    main = order[0]
+    start = min(a.start for a in order)
+    end = max(a.end for a in order)
+    events = [e for e in events if e[1] in index]
+    events.sort(key=lambda e: e[0])
+    total_events = len(events)
+    per_day = {}
+    for e in events:
+        d = local_day(e[0])
+        per_day.setdefault(d, [0, 0])[0] += 1
+    for a in order[1:]:
+        d = local_day(a.start)
+        per_day.setdefault(d, [0, 0])[1] += 1
+    for p in prompts:
+        per_day.setdefault(local_day(p), [0, 0])
+    per_day.setdefault(local_day(start), [0, 0])
+    if total_events > MAX_EVENTS:
+        step = total_events / MAX_EVENTS
+        events = [events[int(i * step)] for i in range(MAX_EVENTS)]
+    replay = {
+        'v': VERSION,
+        'id': sid,
+        'title': clip(title, 90),
+        'project': project_of(cwd, folder),
+        'cwd': cwd,
+        'start': start,
+        'end': end,
+        'agents': [{
+            'id': a.id,
+            'parent': index.get(a.parent, 0) if a is not main else -1,
+            'type': clip(a.type or ('main' if a is main else 'agent'), 32),
+            'desc': clip(a.desc or ('Main conversation' if a is main else ''), 70),
+            'model': a.model,
+            **({'effort': a.effort} if a.effort not in (None, '') else {}),
+            'start': a.start - start,
+            'end': a.end - start,
+            'tools': a.tools,
+            'out': a.out,
+            'ctx': a.ctx,
+            **({'status': a.status} if a.status else {}),
+        } for a in order],
+        # Each tool call: [ms, agent, tool, a few words, the folder it worked in].
+        'events': [[e[0] - start, index[e[1]], clip(e[2], 60), e[3], place_of(e[4] if len(e) > 4 else '', cwd)]
+                   for e in events],
+        'prompts': sorted({p - start for p in prompts})[:400],
+        'totalEvents': total_events,
+        # Messages this chat sent to other chats: [ms, agent, the other chat].
+        'links': [[t - start, index[aid], to] for t, aid, to in sorted(sends)
+                  if aid in index and to != sid][:800],
+        'tool': tool,
+        'host': HOST,
+        'account': account,
+        # What flowed in and out: [ms, 0 in / 1 out, kind, label, times].
+        'io': finish_io(io, start),
+    }
+    kinds = {}
+    for a in order[1:]:
+        kinds[a.type] = kinds.get(a.type, 0) + 1
+    summary = {
+        'id': sid,
+        'title': replay['title'],
+        'project': replay['project'],
+        'start': start,
+        'end': end,
+        'agents': len(order) - 1,
+        'tools': sum(a.tools for a in order),
+        'out': sum(a.out for a in order),
+        'kinds': kinds,
+        'models': sorted({a.model for a in order if a.model})[:6],
+        'act': [[d, v[0], v[1]] for d, v in sorted(per_day.items())],
+        'tool': tool,
+        'account': account,
+    }
+    waiting = sum(1 for x in replay['io'] if x[2] in ('queued', 'proposal'))
+    if waiting:
+        summary['waiting'] = waiting
+    return replay, summary
+
+
+def index_session(project_dir, folder, sid, account='default'):
+    main_path = os.path.join(project_dir, sid + '.jsonl')
+    side_dir = os.path.join(project_dir, sid)
+    agents = {'main': Agent('main')}
+    events, owners, spawns = [], {}, {}
+    info = {'prompts': [], 'sends': [], 'io': []}
+    scan_file(main_path, 'main', agents, events, owners, spawns, info)
+
+    if os.path.isdir(side_dir):
+        for root, _dirs, files in os.walk(side_dir):
+            if os.path.basename(root) == 'tool-results':
+                continue
+            for name in sorted(files):
+                if not name.endswith('.jsonl'):
+                    continue
+                aid = name[:-6]
+                if aid.startswith('agent-'):
+                    aid = aid[6:]
+                if aid not in agents:
+                    agents[aid] = Agent(aid)
+                scan_file(os.path.join(root, name), aid, agents, events, owners, spawns, info)
+                meta = read_json(os.path.join(root, name[:-6] + '.meta.json'), {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                ag = agents[aid]
+                ag.type = meta.get('agentType') or ag.type
+                # What it was set to, when none of its requests said what was sent.
+                if ag.effort is None and isinstance(meta.get('effort'), (str, int)) and meta['effort'] != '':
+                    ag.effort = clip(meta['effort'], 16) if isinstance(meta['effort'], str) else meta['effort']
+                ag.desc = meta.get('description') or ag.desc
+                ag.tool_use_id = meta.get('toolUseId')
+                ag.depth = int(meta.get('spawnDepth') or 1)
+                rel = root.replace('\\', '/')
+                if os.path.basename(root) == 'workflows' or '/workflows/' in rel:
+                    ag.type = ag.type or 'workflow'
+
+    main = agents['main']
+    if main.start is None:
+        return None
+    for ag in agents.values():
+        if ag.id == 'main':
+            continue
+        ag.parent = owners.get(ag.tool_use_id) if ag.tool_use_id else None
+        if ag.parent is None or ag.parent == ag.id or ag.parent not in agents:
+            ag.parent = 'main'
+        if ag.tool_use_id in spawns:
+            kind, desc = spawns[ag.tool_use_id]
+            ag.type = ag.type or kind
+            ag.desc = ag.desc or desc
+        ag.type = ag.type or 'agent'
+        ag.desc = ag.desc or ag.first_prompt or ag.type
+    live = [a for a in agents.values() if a.start is not None]
+    # Children after parents: a child never comes before the agent that started it.
+    order = parents_first(main, [a for a in live if a.id != 'main'], agents)
+    index = {a.id: i for i, a in enumerate(order)}
+    title = ((DESKTOP.get(sid) or {}).get('title') or info.get('title')
+             or clean_title(main.first_prompt) or 'Untitled chat')
+    links = []
+    for t, aid, to in info['sends']:
+        other = resolve_target(sid, to)
+        if other and other != sid:
+            links.append((t, aid, other))
+    began = info.get('cwd') or ''
+    cwd = settled_cwd(began, info.get('cwds') or {})
+    replay, summary = finish_replay(sid, title, cwd, folder, order, index, events,
+                                    info['prompts'], links, 'claude', account, info['io'])
+    if cwd != began:
+        # The scratch folder it left: what else ran there is its work too.
+        summary['began'] = norm_dir(began)
+    sends = {}
+    for _t, _aid, to in info['sends']:
+        sends[to] = sends.get(to, 0) + 1
+    if sends:
+        summary['sends'] = sends
+    if info.get('refs'):
+        summary['refs'] = info['refs']
+    return replay, summary
+
+
+def signature(project_dir, sid):
+    """Newest change time and total size of a chat's transcript files."""
+    newest, size = 0.0, 0
+    paths = [os.path.join(project_dir, sid + '.jsonl')]
+    side = os.path.join(project_dir, sid)
+    if os.path.isdir(side):
+        for root, _dirs, files in os.walk(side):
+            if os.path.basename(root) == 'tool-results':
+                continue
+            paths.extend(os.path.join(root, f) for f in files if f.endswith(('.jsonl', '.meta.json')))
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        newest = max(newest, st.st_mtime)
+        size += st.st_size
+    return [round(newest, 3), size]
+
+
+def claude_homes(home, projects=None):
+    """(projects folder, account) for every Claude account folder, each once."""
+    if projects:
+        name = os.path.basename(os.path.dirname(os.path.abspath(projects)))
+        return [(projects, account_of(name, '.claude'))]
+    found, seen = [], set()
+    names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(home, '.claude*')))
+    names.sort(key=lambda n: (n != '.claude', n))
+    for name in names:
+        if name != '.claude' and not name.startswith('.claude-'):
+            continue
+        path = os.path.join(home, name, 'projects')
+        if not os.path.isdir(path):
+            continue
+        real = os.path.normcase(os.path.realpath(path))
+        if real in seen:
+            continue
+        seen.add(real)
+        found.append((path, account_of(name, '.claude')))
+    return found
+
+
+# ---- Codex ------------------------------------------------------------------
+
+ITEM_RE = re.compile(rb'"item":\{"type":"([A-Za-z]+)"')
+MCP_RE = re.compile(rb'"server":"([^"]*)","tool":"([^"]*)"')
+NAME_RE = re.compile(rb'"name":"([^"]{1,80})"')
+MODEL_RE = re.compile(rb'"model":"([^"]{1,80})"')
+LINE_TS_RE = re.compile(rb'^\{"timestamp":"([0-9T:\.\-]+)Z"')
+SOURCE_ID_RE = re.compile(r'<source_thread_id>\s*([0-9a-fA-F-]{36})\s*</source_thread_id>')
+QUIET_ITEMS = (b'AgentMessage', b'Reasoning', b'ContextCompaction', b'SubAgentActivity', b'UserMessage',
+               b'FunctionCallOutput')
+CALL_TYPES = (b'"type":"function_call"', b'"type":"custom_tool_call"', b'"type":"local_shell_call"',
+              b'"type":"web_search_call"', b'"type":"tool_search_call"')
+BIG_LINE = 2000000
+
+
+def codex_homes(home):
+    """(home folder, account, sessions folders) for every Codex home, each once."""
+    found, seen = [], set()
+    names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(home, '.codex*')))
+    names.sort(key=lambda n: (n != '.codex', n))
+    for name in names:
+        if name != '.codex' and not name.startswith('.codex-'):
+            continue
+        root = os.path.join(home, name)
+        sessions = os.path.join(root, 'sessions')
+        if not os.path.isdir(sessions):
+            continue
+        real = os.path.normcase(os.path.realpath(sessions))
+        if real in seen:
+            continue
+        seen.add(real)
+        dirs = [sessions]
+        archived = os.path.join(root, 'archived_sessions')
+        if os.path.isdir(archived):
+            dirs.append(archived)
+        found.append((root, account_of(name, '.codex'), dirs, real))
+    return found
+
+
+def sqlite_uri(path, mode='mode=ro'):
+    url = pathname2url(os.path.abspath(path)) if pathname2url else os.path.abspath(path)
+    if not url.startswith('/'):
+        url = '/' + url
+    return 'file:' + url + '?' + mode
+
+
+def open_ro(path):
+    """A read-only connection. A WAL index whose folder refuses its shared-memory
+    file cannot open read-only; then it opens immutable, as a snapshot."""
+    last = None
+    for mode in ('mode=ro', 'immutable=1'):
+        try:
+            conn = sqlite3.connect(sqlite_uri(path, mode), uri=True, timeout=0.3)
+            conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
+            return conn
+        except Exception as err:
+            last = err
+    raise last
+
+
+def load_codex_db(root):
+    """Thread facts from state_5.sqlite, read-only; {} when it cannot be read."""
+    path = os.path.join(root, 'state_5.sqlite')
+    threads, edges = {}, {}
+    if not os.path.exists(path):
+        return threads, edges, 'missing'
+    try:
+        conn = open_ro(path)
+    except Exception as err:
+        return threads, edges, str(err)
+    try:
+        cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('threads')")}
+        if 'id' not in cols:
+            return threads, edges, 'no threads table'
+        want = ['id', 'title', 'name', 'cwd', 'thread_source', 'source', 'agent_nickname', 'agent_role',
+                'agent_path', 'model', 'created_at_ms', 'created_at']
+        sel = ', '.join(c if c in cols else 'NULL' for c in want)
+        for row in conn.execute('SELECT %s FROM threads' % sel):
+            rec = dict(zip(want, row))
+            spawn = {}
+            src = rec.get('source')
+            if isinstance(src, str) and src.startswith('{'):
+                try:
+                    spawn = ((json.loads(src).get('subagent') or {}).get('thread_spawn')) or {}
+                except Exception:
+                    spawn = {}
+                if not isinstance(spawn, dict):
+                    spawn = {}
+            rec['spawn_parent'] = spawn.get('parent_thread_id')
+            rec['agent_nickname'] = rec.get('agent_nickname') or spawn.get('agent_nickname')
+            rec['agent_role'] = rec.get('agent_role') or spawn.get('agent_role')
+            rec['agent_path'] = rec.get('agent_path') or spawn.get('agent_path')
+            threads[rec['id']] = rec
+        ecols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('thread_spawn_edges')")}
+        if {'parent_thread_id', 'child_thread_id'} <= ecols:
+            status = 'status' if 'status' in ecols else 'NULL'
+            for child, parent, state in conn.execute(
+                    'SELECT child_thread_id, parent_thread_id, %s FROM thread_spawn_edges' % status):
+                edges[child] = parent
+                # A closed spawn edge: the coordinator closed that agent.
+                if state == 'closed' and child in threads:
+                    threads[child]['closed'] = True
+        return threads, edges, None
+    except Exception as err:
+        return {}, {}, str(err)
+    finally:
+        conn.close()
+
+
+TURN_STATUS = {'completed': 'completed', 'failed': 'failed', 'interrupted': 'interrupted',
+               'inProgress': 'running'}
+
+
+def load_codex_turns(root):
+    """thread id -> {'status': its latest turn's, 'offsets': [(started s, byte offset)]}, from
+    thread_history_1.sqlite, read-only; {} when it cannot be read."""
+    path = os.path.join(root, 'thread_history_1.sqlite')
+    turns = {}
+    if not os.path.exists(path):
+        return turns
+    try:
+        conn = open_ro(path)
+    except Exception:
+        return turns
+    try:
+        cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('thread_turns')")}
+        if not {'thread_id', 'status', 'rollout_ordinal'} <= cols:
+            return turns
+        pick = ', '.join(c if c in cols else 'NULL' for c in ('started_at', 'rollout_byte_offset'))
+        rows = conn.execute('SELECT thread_id, status, rollout_ordinal, %s FROM thread_turns' % pick)
+        for tid, status, ordinal, started, offset in rows:
+            one = turns.setdefault(tid, {'status': '', 'ord': -1, 'offsets': []})
+            if isinstance(ordinal, int) and ordinal > one['ord']:
+                one['ord'], one['status'] = ordinal, TURN_STATUS.get(status, '')
+            if isinstance(offset, int) and offset >= 0:
+                one['offsets'].append((started, offset))
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+    return turns
+
+
+def load_codex_queue(root):
+    """thread id -> [(ms, text)] of messages queued behind its running turn."""
+    path = os.path.join(root, 'queue_1.sqlite')
+    queued = {}
+    if not os.path.exists(path):
+        return queued
+    try:
+        conn = open_ro(path)
+    except Exception:
+        return queued
+    try:
+        rows = conn.execute('SELECT thread_id, payload_json, created_at_ms FROM queued_items ORDER BY queue_order')
+        for tid, payload, at in rows:
+            text = ''
+            try:
+                for block in (json.loads(payload).get('UserInput') or {}).get('content') or []:
+                    if isinstance(block, dict) and isinstance(block.get('text'), str):
+                        text = block['text']
+                        break
+            except Exception:
+                pass
+            if isinstance(at, int):
+                queued.setdefault(tid, []).append((at, clip(text, 70) if text.strip() else 'Queued message'))
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+    return queued
+
+
+def own_offset(turns, created_ms):
+    """Where a thread's own turns start in its rollout: a fork's file begins with
+    the history it copied. 0 when unknown."""
+    if not turns or not created_ms:
+        return 0
+    own = [off for started, off in turns.get('offsets') or ()
+           if isinstance(started, (int, float)) and started * 1000 >= created_ms - 1000]
+    return min(own) if own else 0
+
+
+ZSTD = shutil.which('zstd') or next(
+    (p for p in ('/opt/homebrew/bin/zstd', '/usr/local/bin/zstd', '/usr/bin/zstd') if os.path.exists(p)), None)
+DB_MARK = 'codexdb:'
+
+
+def rollout_files(dirs):
+    """thread id -> rollout path, for every rollout under these folders. Codex
+    compresses older rollouts to .jsonl.zst; a plain copy wins over one."""
+    files = {}
+    for top in dirs:
+        for root, _dirs, names in os.walk(top):
+            for name in names:
+                if not name.startswith('rollout-'):
+                    continue
+                packed = name.endswith('.jsonl.zst')
+                stem = name[:-4] if packed else name
+                if not stem.endswith('.jsonl') or len(stem) <= 42:
+                    continue
+                tid = stem[-42:-6]
+                if not UUID_RE.match(tid):
+                    continue
+                path = os.path.join(root, name)
+                if not packed or tid not in files:
+                    files[tid] = path
+    return files
+
+
+class Unzstd:
+    """A compressed rollout read line by line through the zstd tool."""
+
+    def __init__(self, path):
+        self.proc = subprocess.Popen([ZSTD, '-dcq', path], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, bufsize=1 << 20)
+        self.out = self.proc.stdout
+
+    def __iter__(self):
+        return iter(self.out)
+
+    def readline(self, limit=-1):
+        return self.out.readline(limit)
+
+    def read(self, n=-1):
+        return self.out.read(n)
+
+    def skip(self, n):
+        while n > 0:
+            chunk = self.out.read(min(n, 1 << 20))
+            if not chunk:
+                return
+            n -= len(chunk)
+
+    def close(self):
+        try:
+            self.out.close()
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def is_zst(path):
+    return isinstance(path, str) and path.endswith('.zst')
+
+
+def readable(path):
+    """Whether this machine can read the rollout: a .zst needs the zstd tool."""
+    return not is_zst(path) or ZSTD is not None
+
+
+# ---- Codex chats whose rollout is gone: thread_history_1.sqlite --------------
+# Codex deletes the rollouts of archived chats but keeps their items in its
+# history database. Those items are turned back into the rollout lines
+# scan_rollout reads (camelCase items -> the rollout's PascalCase ones).
+
+DB_TYPES = {'commandExecution': 'CommandExecution', 'mcpToolCall': 'McpToolCall', 'fileChange': 'FileChange',
+            'imageView': 'ImageView', 'collabAgentToolCall': 'CollabAgentToolCall', 'webSearch': 'WebSearch',
+            'userMessage': 'UserMessage', 'functionCallOutput': 'FunctionCallOutput',
+            'imageGeneration': 'ImageGeneration'}
+DB_ACTIONS = {'read': 'read', 'listFiles': 'list_files', 'search': 'search'}
+
+
+def load_codex_items(root):
+    """thread id -> [item count, newest ordinal] in thread_history_1.sqlite; {} when unread."""
+    path = os.path.join(root, 'thread_history_1.sqlite')
+    found = {}
+    if not os.path.exists(path):
+        return found
+    try:
+        conn = open_ro(path)
+    except Exception:
+        return found
+    try:
+        cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('thread_items')")}
+        if not {'thread_id', 'item_json', 'rollout_ordinal'} <= cols:
+            return found
+        newest = 'MAX(updated_at_ordinal)' if 'updated_at_ordinal' in cols else 'MAX(rollout_ordinal)'
+        for tid, count, top in conn.execute(
+                'SELECT thread_id, COUNT(*), %s FROM thread_items GROUP BY thread_id' % newest):
+            found[tid] = [count, top or 0]
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+    return found
+
+
+def db_item(item):
+    """A history-database item as the rollout's item_completed item, or None."""
+    kind = DB_TYPES.get(item.get('type'))
+    if kind is None:
+        return None
+    out = {'type': kind}
+    if kind == 'CommandExecution':
+        out['command'] = item.get('command')
+        out['cwd'] = item.get('cwd')
+        parsed = []
+        for act in item.get('commandActions') or ():
+            if isinstance(act, dict) and act.get('type') in DB_ACTIONS:
+                parsed.append({'type': DB_ACTIONS[act['type']], 'name': act.get('name'), 'path': act.get('path'),
+                               'query': act.get('query')})
+        out['parsed_cmd'] = parsed
+    elif kind == 'McpToolCall':
+        out.update(server=item.get('server'), tool=item.get('tool'), arguments=item.get('arguments'))
+    elif kind == 'FileChange':
+        changes = item.get('changes')
+        if isinstance(changes, list):
+            out['changes'] = {c['path']: {} for c in changes if isinstance(c, dict) and isinstance(c.get('path'), str)}
+        elif isinstance(changes, dict):
+            out['changes'] = {k: {} for k in changes}
+    elif kind == 'ImageView':
+        out['path'] = item.get('path')
+    elif kind == 'CollabAgentToolCall':
+        out['tool'] = item.get('tool')
+    elif kind == 'UserMessage':
+        out['content'] = [b for b in item.get('content') or () if isinstance(b, dict) and b.get('type') == 'text'][:1]
+    elif kind == 'FunctionCallOutput':
+        out['name'] = item.get('name')
+        out['output'] = str(item.get('output') or '')[:2000]
+    return out
+
+
+def iso_ms(ms):
+    stamp = datetime.datetime.fromtimestamp(ms / 1000.0, datetime.timezone.utc)
+    return stamp.strftime('%Y-%m-%dT%H:%M:%S.') + '%03dZ' % (ms % 1000)
+
+
+def db_lines(path, tid):
+    """The thread's items from the history database, as rollout lines."""
+    lines = []
+    try:
+        conn = open_ro(path)
+    except Exception:
+        return lines
+    try:
+        cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('thread_items')")}
+        started = 'started_at_ms' if 'started_at_ms' in cols else 'NULL'
+        rows = conn.execute('SELECT item_json, created_at_ms, %s FROM thread_items WHERE thread_id = ? '
+                            'ORDER BY rollout_ordinal' % started, (tid,))
+        for raw, created, began in rows:
+            try:
+                item = db_item(json.loads(raw))
+            except Exception:
+                continue
+            at = began if isinstance(began, int) and began > 0 else created
+            if item is None or not isinstance(at, int) or at <= 0:
+                continue
+            line = {'timestamp': iso_ms(at)[:-1] + 'Z', 'type': 'event_msg',
+                    'payload': {'type': 'item_completed', 'item': item, 'started_at_ms': at}}
+            lines.append(json.dumps(line, separators=(',', ':')).encode() + b'\n')
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return lines
+
+
+def db_meta(rec):
+    """A rollout header made from the thread's state_5 row, for a thread with no rollout."""
+    src = rec.get('source')
+    if isinstance(src, str) and src.startswith('{'):
+        try:
+            src = json.loads(src)
+        except Exception:
+            pass
+    born = created_ms(rec, {})
+    meta = {'source': src, 'cwd': rec.get('cwd') or '', 'thread_source': rec.get('thread_source')}
+    if born:
+        meta['timestamp'] = iso_ms(born)
+    return meta
+
+
+def rollout_meta(path):
+    """The rollout's session_meta payload, or {}."""
+    try:
+        handle = open_from(path, 0)
+        if handle is None:
+            return {}
+        with handle as fh:
+            first = fh.readline(4000000)
+        rec = json.loads(first)
+        if rec.get('type') == 'session_meta' and isinstance(rec.get('payload'), dict):
+            return rec['payload']
+    except Exception:
+        pass
+    return {}
+
+
+def shell_detail(item):
+    parsed = item.get('parsed_cmd')
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        p = parsed[0]
+        if p.get('type') in ('read', 'list_files', 'search'):
+            for key in ('name', 'path', 'query'):
+                if isinstance(p.get(key), str) and p.get(key):
+                    return clip(base_name(p[key]) if key != 'query' else p[key], 48)
+    cmd = item.get('command')
+    text = cmd[-1] if isinstance(cmd, list) and cmd else cmd
+    if isinstance(text, str) and text.strip():
+        word = text.strip().split()[0]
+        return clip(base_name(word.strip('"\'')), 48)
+    return ''
+
+
+def codex_event(item):
+    """(tool name, detail, folder) for one completed Codex item, or None."""
+    kind = item.get('type')
+    if kind == 'CommandExecution':
+        cwd = item.get('cwd')
+        cmd = item.get('command')
+        text = cmd[-1] if isinstance(cmd, list) and cmd else cmd
+        return 'shell', shell_detail(item), cli_of('shell', text) or (cwd if isinstance(cwd, str) else '')
+    if kind == 'McpToolCall':
+        server, tool = item.get('server') or '?', item.get('tool') or '?'
+        args = item.get('arguments')
+        detail = detail_of(tool, args)
+        if not detail and isinstance(args, dict) and isinstance(args.get('title'), str):
+            detail = clip(args['title'], 48)
+        return 'mcp__%s__%s' % (server, tool), detail, cli_of('mcp__%s__%s' % (server, tool), None)
+    if kind == 'FileChange':
+        changes = item.get('changes')
+        names = list(changes) if isinstance(changes, dict) else []
+        detail = base_name(names[0]) if names else ''
+        if len(names) > 1:
+            detail += ' +%d' % (len(names) - 1)
+        return 'apply_patch', clip(detail, 48), dir_of('', {'file_path': names[0]}) if names else ''
+    if kind == 'Extension':
+        return item.get('kind') or 'extension', detail_of('', item)
+    if kind == 'ImageView':
+        return 'view_image', clip(base_name(item.get('path') or ''), 48), dir_of('', {'file_path': item.get('path') or ''})
+    if kind == 'CollabAgentToolCall':
+        return item.get('tool') or 'collab', ''
+    return kind or '?', ''
+
+
+def open_from(path, offset):
+    """The rollout, opened at `offset` on a line's start; None when unreadable.
+    A .zst rollout streams through zstd; a history-database thread is rebuilt."""
+    if path.startswith(DB_MARK):
+        db, _, tid = path[len(DB_MARK):].rpartition('|')
+        return io.BytesIO(b''.join(db_lines(db, tid)))
+    if is_zst(path):
+        if ZSTD is None:
+            return None
+        try:
+            handle = Unzstd(path)
+        except OSError:
+            return None
+        if offset > 0:
+            handle.skip(offset - 1)
+            if handle.read(1) != b'\n':
+                handle.readline()
+        return handle
+    try:
+        handle = open(path, 'rb')
+    except OSError:
+        return None
+    if offset > 0:
+        try:
+            if offset < os.fstat(handle.fileno()).st_size:
+                handle.seek(offset - 1)
+                if handle.read(1) != b'\n':
+                    handle.readline()   # landed mid-line: start at the next one
+        except OSError:
+            handle.seek(0)
+    return handle
+
+
+def item_io(item, at, is_root, info):
+    """What one completed Codex item moved in or out of the chat."""
+    kind = item.get('type')
+    if kind == 'FileChange':
+        changes = item.get('changes')
+        for name in (list(changes) if isinstance(changes, dict) else [])[:8]:
+            info['io'].append((at, OUT, file_kind(name), clip(base_name(name), 60)))
+    elif kind == 'CommandExecution':
+        parsed = item.get('parsed_cmd')
+        for p in (parsed if isinstance(parsed, list) else [])[:4]:
+            if isinstance(p, dict) and p.get('type') == 'read':
+                name = p.get('path') or p.get('name')
+                if isinstance(name, str) and name:
+                    info['io'].append((at, IN, file_kind(name), clip(base_name(name), 60)))
+    elif kind == 'ImageView' and isinstance(item.get('path'), str):
+        info['io'].append((at, IN, 'doc', clip(base_name(item['path']), 60)))
+
+
+def scan_rollout(path, aid, agent, events, info, is_root, since=0, offset=0):
+    """Fold one Codex rollout into its agent and the chat's events.
+
+    A thread forked from another, or spawned with its history, begins with
+    lines it copied: `offset` skips them when the turn index knows where its
+    own turns start, and lines dated before `since` (ms) are left out."""
+    calls = []          # response_item calls, used only when no item events exist
+    own_events = 0
+    out_total = 0
+    handle = open_from(path, offset)
+    if handle is None:
+        return
+    with handle:
+        for raw in handle:
+            head = raw[:700]
+            m = LINE_TS_RE.match(head)
+            t = ts_ms(m.group(1).decode()) if m else None
+            if since and t is not None and t < since:
+                continue
+            if t is not None:
+                agent.start = t if agent.start is None else min(agent.start, t)
+                agent.end = t if agent.end is None else max(agent.end, t)
+            if b'"type":"event_msg"' in head:
+                if b'"type":"item_completed"' in head:
+                    im = ITEM_RE.search(head)
+                    kind = im.group(1) if im else b''
+                    if kind in QUIET_ITEMS and kind not in (b'UserMessage', b'FunctionCallOutput'):
+                        continue
+                    if len(raw) > BIG_LINE:
+                        if kind in QUIET_ITEMS:
+                            continue
+                        name = 'shell' if kind == b'CommandExecution' else kind.decode() or '?'
+                        mm = MCP_RE.search(head) if kind == b'McpToolCall' else None
+                        if mm:
+                            name = 'mcp__%s__%s' % (mm.group(1).decode('utf-8', 'replace'),
+                                                    mm.group(2).decode('utf-8', 'replace'))
+                        if t is not None:
+                            agent.tools += 1
+                            own_events += 1
+                            events.append((t, aid, name, ''))
+                        continue
+                    try:
+                        payload = json.loads(raw).get('payload') or {}
+                    except Exception:
+                        continue
+                    item = payload.get('item') if isinstance(payload, dict) else None
+                    if not isinstance(item, dict):
+                        continue
+                    at = payload.get('started_at_ms')
+                    at = at if isinstance(at, int) and at > 0 else t
+                    if kind == b'UserMessage':
+                        text = ''
+                        for block in item.get('content') or []:
+                            if isinstance(block, dict) and isinstance(block.get('text'), str):
+                                text = block['text']
+                                break
+                        if text and not agent.first_prompt and not text.lstrip().startswith('<'):
+                            agent.first_prompt = clip(text, 160)
+                        if is_root and at is not None:
+                            info['prompts'].append(at)
+                            if text and not text.lstrip().startswith('<'):
+                                info['io'].append((at, IN, 'prompt', clip(text, 70)))
+                        continue
+                    if kind == b'FunctionCallOutput':
+                        if is_root and item.get('name') == 'create_thread' and not info.get('created_by'):
+                            sm = SOURCE_ID_RE.search(str(item.get('output') or '')[:2000])
+                            if sm:
+                                info['created_by'] = sm.group(1)
+                        continue
+                    ev = codex_event(item)
+                    if ev is None or at is None:
+                        continue
+                    agent.tools += 1
+                    own_events += 1
+                    events.append((at, aid, ev[0], ev[1], ev[2] if len(ev) > 2 else ''))
+                    item_io(item, at, is_root, info)
+                    if item.get('type') == 'McpToolCall':
+                        args = item.get('arguments') if isinstance(item.get('arguments'), dict) else {}
+                        tool = item.get('tool') or ''
+                        to = None
+                        if tool == 'send_message_to_thread':
+                            to = args.get('threadId') or args.get('thread_id')
+                        elif tool == 'send_message':
+                            to = args.get('session_id') or args.get('sessionId') or args.get('to')
+                        if isinstance(to, str) and to:
+                            info['sends'].append((at, aid, to))
+                            info['io'].append((at, OUT, 'chat', chat_label(to)))
+                elif b'"type":"token_count"' in head and len(raw) < 200000:
+                    try:
+                        tinfo = (json.loads(raw).get('payload') or {}).get('info') or {}
+                    except Exception:
+                        continue
+                    total = tinfo.get('total_token_usage') or {}
+                    last = tinfo.get('last_token_usage') or {}
+                    out_total = max(out_total, int(total.get('output_tokens') or 0))
+                    agent.ctx = max(agent.ctx, int(last.get('input_tokens') or 0))
+                elif b'"type":"user_message"' in head and len(raw) < 200000:
+                    # Older rollouts: the user's turn as an event.
+                    try:
+                        text = (json.loads(raw).get('payload') or {}).get('message') or ''
+                    except Exception:
+                        text = ''
+                    if isinstance(text, str) and text and not agent.first_prompt and not text.startswith('<'):
+                        agent.first_prompt = clip(text, 160)
+                    if is_root and t is not None:
+                        info['prompts'].append(t)
+                        if isinstance(text, str) and text and not text.startswith('<'):
+                            info['io'].append((t, IN, 'prompt', clip(text, 70)))
+            elif b'"type":"turn_context"' in head:
+                mm = MODEL_RE.search(raw[:20000])
+                if mm and not agent.model:
+                    agent.model = mm.group(1).decode('utf-8', 'replace')
+            elif b'"type":"response_item"' in head and any(c in head for c in CALL_TYPES):
+                nm = NAME_RE.search(head)
+                if t is not None:
+                    calls.append((t, nm.group(1).decode('utf-8', 'replace') if nm else 'tool'))
+    agent.out = out_total
+    if own_events == 0 and calls:
+        for t, name in calls:
+            agent.tools += 1
+            events.append((t, aid, name, ''))
+
+
+def codex_sig(paths, items=None):
+    newest, size = 0.0, 0
+    for path in paths:
+        if path.startswith(DB_MARK):
+            count, top = (items or {}).get(path.rpartition('|')[2]) or (0, 0)
+            size += count
+            newest = max(newest, float(top))
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        newest = max(newest, st.st_mtime)
+        size += st.st_size
+    return [round(newest, 3), size, len(paths)]
+
+
+META_KEEP = ('source', 'session_id', 'parent_thread_id', 'thread_source', 'timestamp', 'cwd', 'agent_path',
+             'agent_nickname', 'agent_role', 'forked_from_id', 'forked_from_thread_id', 'forkedFromId', 'id')
+
+
+def packed_meta(path, root):
+    """rollout_meta, remembered across runs by path|size|mtime: a compressed
+    rollout's header costs a zstd process, and opening every plain one, near
+    two thousand, costs about a second."""
+    known = root.setdefault('metaCache', {})
+    try:
+        st = os.stat(path)
+        key = '%s|%d|%d' % (path, st.st_size, int(st.st_mtime))
+    except OSError:
+        return {}
+    meta = known.get(key)
+    if meta is None:
+        meta = {k: v for k, v in rollout_meta(path).items() if k in META_KEEP}
+        known[key] = meta
+    root.setdefault('metaUsed', {})[key] = meta
+    return meta
+
+
+def plan_codex(root):
+    """Group one Codex home's rollouts into chats: {root id: [thread ids]}."""
+    threads, edges, db_error = load_codex_db(root['home'])
+    root['turns'] = load_codex_turns(root['home'])
+    root['queued'] = load_codex_queue(root['home'])
+    root['items'] = load_codex_items(root['home'])
+    files = root['files']
+    # A thread whose rollout is gone (Codex deletes archived chats' rollouts), or
+    # cannot be read here, is rebuilt from the history database when it is there.
+    history = os.path.join(root['home'], 'thread_history_1.sqlite')
+    for tid in threads:
+        if tid in root['items'] and (tid not in files or not readable(files[tid])):
+            files[tid] = DB_MARK + history + '|' + tid
+    for tid in [t for t, path in files.items() if not readable(path)]:
+        del files[tid]
+    metas = {tid: (db_meta(threads.get(tid) or {}) if path.startswith(DB_MARK) else packed_meta(path, root))
+             for tid, path in files.items()}
+
+    def parent_of(tid):
+        if tid in edges:
+            return edges[tid]
+        rec = threads.get(tid) or {}
+        if rec.get('spawn_parent'):
+            return rec['spawn_parent']
+        meta = metas.get(tid) or {}
+        src = meta.get('source')
+        if isinstance(src, dict) and isinstance(src.get('subagent'), dict):
+            spawn = src['subagent'].get('thread_spawn')
+            if isinstance(spawn, dict) and spawn.get('parent_thread_id'):
+                return spawn['parent_thread_id']
+            return meta.get('parent_thread_id') or (meta.get('session_id') if meta.get('session_id') != tid else None)
+        if (rec.get('thread_source') or meta.get('thread_source')) in ('subagent', 'guardian_review'):
+            return meta.get('parent_thread_id')
+        return None
+
+    parents = {}
+    for tid in files:
+        seen, cur, found = {tid}, tid, None
+        while True:
+            p = parent_of(cur)
+            if not p or p in seen:
+                break
+            if p in files:
+                found = p
+                break
+            seen.add(p)
+            cur = p
+        if found is None:
+            sess = (metas.get(tid) or {}).get('session_id')
+            if parent_of(tid) and sess and sess != tid and sess in files:
+                found = sess
+        parents[tid] = found
+
+    def root_of(tid):
+        seen = {tid}
+        while parents.get(tid) and parents[tid] not in seen:
+            tid = parents[tid]
+            seen.add(tid)
+        return tid
+
+    # Auto-review threads are not agents of their own: each becomes one
+    # 'auto_review' event on the thread whose action it reviewed.
+    reviews, skip = {}, set()
+    for tid in files:
+        rec, meta = threads.get(tid) or {}, metas.get(tid) or {}
+        src = meta.get('source')
+        guardian = (rec.get('thread_source') or meta.get('thread_source')) == 'guardian_review' or (
+            isinstance(src, dict) and isinstance(src.get('subagent'), dict)
+            and src['subagent'].get('other') == 'guardian')
+        if guardian:
+            skip.add(tid)
+            at = ts_ms(str(meta.get('timestamp') or ''))
+            if parents.get(tid) and at is not None:
+                reviews.setdefault(parents[tid], []).append(at)
+    chats = {}
+    for tid in files:
+        if tid in skip:
+            continue
+        chats.setdefault(root_of(tid), []).append(tid)
+    return chats, parents, threads, metas, db_error, reviews
+
+
+def created_ms(rec, meta):
+    at = rec.get('created_at_ms')
+    if isinstance(at, int) and at > 0:
+        return at
+    if isinstance(rec.get('created_at'), int) and rec['created_at'] > 0:
+        return rec['created_at'] * 1000
+    return ts_ms(str(meta.get('timestamp') or '')) or 0
+
+
+def copied_prefix(tid, root_id, rec, meta, turns):
+    """(since ms, byte offset) past the history a thread copied, or (0, 0)."""
+    src = meta.get('source')
+    is_sub = tid != root_id or isinstance(src, dict) and isinstance(src.get('subagent'), dict)
+    forked = any(isinstance(meta.get(k), str) for k in ('forked_from_id', 'forked_from_thread_id', 'forkedFromId'))
+    if not (is_sub or forked):
+        return 0, 0
+    born = created_ms(rec, meta)
+    return (born - 1000 if born else 0), own_offset(turns.get(tid), born)
+
+
+def agent_name(rec, meta):
+    """The last part of its agent path, else its nickname: the Swarm Companion's rule."""
+    path = rec.get('agent_path') or meta.get('agent_path')
+    if isinstance(path, str) and path.strip('/'):
+        return path.rstrip('/').rsplit('/', 1)[-1]
+    return rec.get('agent_nickname') or meta.get('agent_nickname') or ''
+
+
+def index_codex_chat(root_id, members, home, parents, threads, metas, reviews):
+    files = home['files']
+    turns = home.get('turns') or {}
+    agents, events = {}, []
+    info = {'prompts': [], 'sends': [], 'io': []}
+    for tid in members:
+        ag = agents[tid] = Agent(tid)
+        since, offset = copied_prefix(tid, root_id, threads.get(tid) or {}, metas.get(tid) or {}, turns)
+        scan_rollout(files[tid], tid, ag, events, info, tid == root_id, since, offset)
+        for at in reviews.get(tid) or ():
+            events.append((at, tid, 'auto_review', ''))
+    main = agents[root_id]
+    if main.start is None:
+        return None
+    for tid, ag in agents.items():
+        rec = threads.get(tid) or {}
+        meta = metas.get(tid) or {}
+        ag.model = rec.get('model') or ag.model
+        # Its latest turn's status; a closed spawn edge closes it.
+        ag.status = 'closed' if rec.get('closed') else (turns.get(tid) or {}).get('status', '')
+        if tid == root_id:
+            ag.type = 'main'
+            continue
+        ag.parent = parents.get(tid) if parents.get(tid) in agents else root_id
+        ag.type = rec.get('agent_role') or meta.get('agent_role') or 'agent'
+        ag.desc = agent_name(rec, meta) or ag.first_prompt or ag.type
+    # Messages queued behind the chat's running turn, still waiting.
+    for at, text in (home.get('queued') or {}).get(root_id) or ():
+        info['io'].append((at, IN, 'queued', text))
+        main.end = max(main.end, at)
+    live = [a for a in agents.values() if a.start is not None]
+    # Children after parents: a child never starts before the thread that spawned it.
+    order = parents_first(main, [a for a in live if a.id != root_id], agents)
+    index = {a.id: i for i, a in enumerate(order)}
+    rec = threads.get(root_id) or {}
+    meta = metas.get(root_id) or {}
+    db_title = ' '.join(str(rec.get('name') or '').split()) or ' '.join(str(rec.get('title') or '').split())
+    title = db_title or clean_title(main.first_prompt) or 'Untitled chat'
+    cwd = rec.get('cwd') or meta.get('cwd') or ''
+    links = []
+    for t, aid, to in info['sends']:
+        other = resolve_target(root_id, to)
+        if other and other != root_id:
+            links.append((t, aid, other))
+    replay, summary = finish_replay(root_id, title, cwd, 'codex', order, index, events, info['prompts'],
+                                    links, 'codex', home['account'], info['io'])
+    sends = {}
+    for _t, _aid, to in info['sends']:
+        sends[to] = sends.get(to, 0) + 1
+    if sends:
+        summary['sends'] = sends
+    created_by = info.get('created_by')
+    if created_by and created_by != root_id:
+        summary['createdBy'] = created_by
+    for key in ('forked_from_id', 'forked_from_thread_id', 'forkedFromId'):
+        val = meta.get(key)
+        if isinstance(val, str) and UUID_RE.match(val) and val != root_id:
+            summary['forkedFrom'] = val
+            break
+    return replay, summary
+
+
+# ---- Antigravity and Cursor -------------------------------------------------
+# Their tool names and argument keys are mapped onto the ones the map already
+# reads (Read, Edit, Bash, file_path, path, command...), so a call is coloured
+# and placed the same way whichever tool made it.
+
+FOREIGN_TOOLS = {
+    'view_file': 'Read', 'read_file': 'Read', 'view_file_outline': 'Read', 'view_code_item': 'Read',
+    'list_dir': 'list_dir', 'grep_search': 'Grep', 'find_by_name': 'Glob', 'codebase_search': 'search',
+    'write_to_file': 'Write', 'write_file': 'Write', 'edit_file': 'Edit', 'replace_file_content': 'Edit',
+    'multi_replace_file_content': 'MultiEdit', 'run_command': 'Bash', 'command_status': 'Bash',
+    'send_command_input': 'Bash', 'read_url_content': 'WebFetch', 'search_web': 'WebSearch',
+    'webview_browser': 'WebFetch', 'invoke_subagent': 'Agent', 'browser_subagent': 'Agent',
+    # Cursor
+    'StrReplace': 'Edit', 'Delete': 'Edit', 'Shell': 'Bash', 'AwaitShell': 'Bash', 'LS': 'list_dir',
+    'ReadLints': 'Read', 'Task': 'Agent',
+}
+FOREIGN_KEYS = {'file_path': ('file_path', 'AbsolutePath', 'TargetFile', 'target_file', 'filePath'),
+                'path': ('path', 'Path', 'SearchPath', 'DirectoryPath', 'SearchDirectory', 'target_directory'),
+                'command': ('command', 'CommandLine', 'commandLine'),
+                'cwd': ('Cwd', 'cwd', 'working_directory', 'workdir'),
+                'query': ('query', 'Query', 'search_term', 'Pattern', 'pattern', 'glob_pattern'),
+                'url': ('url', 'Url', 'URL'),
+                'description': ('description', 'toolSummary', 'Description')}
+
+
+def foreign_call(name, args):
+    """(tool name, detail, folder) for an Antigravity or Cursor call, in the map's own terms."""
+    inp = {}
+    if isinstance(args, dict):
+        for want, keys in FOREIGN_KEYS.items():
+            for k in keys:
+                if isinstance(args.get(k), str) and args[k]:
+                    inp[want] = args[k]
+                    break
+        urls = args.get('urls')
+        if 'url' not in inp and isinstance(urls, list) and urls and isinstance(urls[0], str):
+            inp['url'] = urls[0]
+    if name == 'CallDynamicTool' and isinstance(args, dict):
+        details = args.get('mcpDetails') if isinstance(args.get('mcpDetails'), dict) else {}
+        server = details.get('serverName') or args.get('namespace') or 'tool'
+        name = 'mcp__%s__%s' % (server, args.get('toolName') or 'call')
+        inner = args.get('arguments')
+        return name, detail_of(name, inner if isinstance(inner, dict) else {}), ''
+    tool = FOREIGN_TOOLS.get(name, name)
+    for key in ('file_path', 'path'):
+        if key in inp:
+            inp[key] = inp[key][7:] if inp[key].startswith('file://') else inp[key]
+    if tool == 'Bash':
+        cmd = inp.get('command') or ''
+        word = cmd.strip().split()[0] if cmd.strip() else ''
+        return tool, clip(base_name(word.strip('"\'')), 48), cli_of('Bash', cmd) or inp.get('cwd', '')
+    detail = detail_of(tool, {k: v for k, v in inp.items() if k != 'description'}) or detail_of(tool, inp)
+    return tool, detail, dir_of(tool, inp)
+
+
+def pb_varint(buf, pos):
+    val = shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7f) << shift
+        shift += 7
+        if b < 0x80:
+            return val, pos
+        if shift > 63:
+            break
+    return None, len(buf) + 1
+
+
+def pb_fields(buf):
+    """(field, value) at one protobuf level: ints for varints, bytes otherwise."""
+    pos = 0
+    while buf and pos < len(buf):
+        tag, pos = pb_varint(buf, pos)
+        if tag is None:
+            return
+        wire, field = tag & 7, tag >> 3
+        if wire == 0:
+            val, pos = pb_varint(buf, pos)
+        elif wire == 1:
+            val, pos = buf[pos:pos + 8], pos + 8
+        elif wire == 5:
+            val, pos = buf[pos:pos + 4], pos + 4
+        elif wire == 2:
+            n, pos = pb_varint(buf, pos)
+            if n is None or pos + n > len(buf):
+                return
+            val, pos = buf[pos:pos + n], pos + n
+        else:
+            return
+        yield field, val
+
+
+def pb_get(buf, path):
+    """The first value along a field path, or None."""
+    for want in path:
+        if not isinstance(buf, (bytes, bytearray, memoryview)):
+            return None
+        buf = next((v for f, v in pb_fields(buf) if f == want), None)
+    return buf
+
+
+def pb_text(buf, path):
+    val = pb_get(buf, path)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        try:
+            return bytes(val).decode('utf-8')
+        except UnicodeDecodeError:
+            return ''
+    return ''
+
+
+def agy_step_ms(payload):
+    stamp = pb_get(payload, [5, 1])
+    secs = pb_get(stamp, [1]) if stamp is not None else None
+    if not isinstance(secs, int) or secs <= 0:
+        return None
+    nanos = pb_get(stamp, [2])
+    return secs * 1000 + (nanos // 1000000 if isinstance(nanos, int) else 0)
+
+
+def agy_ms(text):
+    """'2026-10-11 06:42:23.526766+00:00' -> ms; None for the zero date or junk."""
+    m = re.match(r'^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(\.\d+)?', str(text or ''))
+    if not m or m.group(1) < '2000':
+        return None
+    return ts_ms(m.group(1) + 'T' + m.group(2) + (m.group(3) or '')[:4])
+
+
+def agy_workspace(uris):
+    try:
+        first = (json.loads(uris or '[]') or [''])[0]
+    except Exception:
+        return ''
+    if not isinstance(first, str) or not first.startswith('file://'):
+        return ''
+    from urllib.parse import unquote
+    return unquote(first[7:])
+
+
+def agy_summaries(folder):
+    path = os.path.join(folder, 'conversation_summaries.db')
+    if not os.path.exists(path):
+        return []
+    try:
+        conn = open_ro(path)
+    except Exception:
+        return []
+    try:
+        cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('conversation_summaries')")}
+        want = ['conversation_id', 'title', 'preview', 'last_modified_time', 'workspace_uris',
+                'parent_conversation_id', 'agent_name', 'last_user_input_time']
+        sel = ', '.join(c if c in cols else 'NULL' for c in want)
+        return [dict(zip(want, r)) for r in conn.execute('SELECT %s FROM conversation_summaries' % sel)]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def agy_sig(db):
+    out = []
+    for path in (db, db + '-wal'):
+        try:
+            st = os.stat(path)
+            out += [int(st.st_mtime), st.st_size]
+        except OSError:
+            out += [0, 0]
+    return out
+
+
+def scan_agy(db, aid, agent, events, info, is_root):
+    """Fold one Antigravity conversation database into its agent and the chat's events."""
+    if not os.path.exists(db):
+        return
+    conn = open_ro(db)
+    try:
+        for kind, payload in conn.execute(
+                'SELECT step_type, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx'):
+            if not isinstance(payload, (bytes, bytearray)):
+                continue
+            at = agy_step_ms(payload)
+            if at is None:
+                continue
+            agent.start = at if agent.start is None else min(agent.start, at)
+            agent.end = at if agent.end is None else max(agent.end, at)
+            if kind == 14:
+                text = pb_text(payload, [19, 2]).strip()
+                if text and not agent.first_prompt:
+                    agent.first_prompt = clip(text, 160)
+                if is_root:
+                    info['prompts'].append(at)
+                    if text:
+                        info['io'].append((at, IN, 'prompt', clip(text, 70)))
+                continue
+            turn = pb_get(payload, [20])
+            for field, call in pb_fields(turn if isinstance(turn, (bytes, bytearray)) else b''):
+                if field != 7:
+                    continue
+                name = pb_text(call, [2])
+                if not name:
+                    continue
+                try:
+                    args = json.loads(pb_text(call, [3]) or '{}')
+                except Exception:
+                    args = {}
+                tool, detail, where = foreign_call(name, args)
+                agent.tools += 1
+                events.append((at, aid, tool, detail, where))
+                target = (args.get('TargetFile') or args.get('AbsolutePath') or args.get('Path')) if isinstance(args, dict) else None
+                if isinstance(target, str) and target:
+                    kind_io = OUT if tool in ('Write', 'Edit', 'MultiEdit') else IN
+                    info['io'].append((at, kind_io, file_kind(target), clip(base_name(target), 60)))
+        try:
+            row = conn.execute('SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1').fetchone()
+        except Exception:
+            row = None
+        if row and isinstance(row[0], (bytes, bytearray)):
+            agent.model = pb_text(row[0], [1, 21]) or pb_text(row[0], [1, 19]) or agent.model
+    finally:
+        conn.close()
+
+
+def antigravity_chats(home):
+    """(cache key, signature, chat id, compute) for every Antigravity chat; a
+    conversation with a parent is an agent in its root's replay. The app and
+    the CLI list mostly the same conversations, each keeping some databases:
+    one list, and each conversation's database from whichever folder has it."""
+    rows, dbs = {}, {}
+    for name in ('antigravity', 'antigravity-cli'):
+        folder = os.path.join(home, '.gemini', name)
+        for r in agy_summaries(folder):
+            cid = r.get('conversation_id')
+            if not cid:
+                continue
+            old = rows.get(cid)
+            if old is None or str(r.get('last_modified_time') or '') > str(old.get('last_modified_time') or ''):
+                merged = dict(old or {})
+                merged.update({k: v for k, v in r.items() if v not in (None, '')})
+                rows[cid] = merged
+            else:
+                for k, v in r.items():
+                    if old.get(k) in (None, '') and v not in (None, ''):
+                        old[k] = v
+            db = os.path.join(folder, 'conversations', cid + '.db')
+            if os.path.exists(db) and (cid not in dbs or os.path.getsize(db) > os.path.getsize(dbs[cid])):
+                dbs[cid] = db
+    if not rows:
+        return
+
+    def root_of(cid):
+        seen = {cid}
+        while (rows.get(cid) or {}).get('parent_conversation_id') in rows and rows[cid]['parent_conversation_id'] not in seen:
+            cid = rows[cid]['parent_conversation_id']
+            seen.add(cid)
+        return cid
+
+    chats = {}
+    for cid in rows:
+        chats.setdefault(root_of(cid), []).append(cid)
+    for root_id, members in chats.items():
+        members.sort(key=lambda c: (c != root_id, c))
+        sig = [agy_sig(dbs.get(c, '')) + [str(rows[c].get('last_modified_time'))] for c in members]
+        yield ('antigravity:' + root_id, sig, root_id,
+               lambda r=root_id, m=members: index_agy_chat(r, m, rows, dbs))
+
+
+def index_agy_chat(root_id, members, rows, dbs, account='default'):
+    agents, events = {}, []
+    info = {'prompts': [], 'sends': [], 'io': []}
+    for cid in members:
+        rec = rows[cid]
+        ag = agents[cid] = Agent(cid)
+        if cid in dbs:
+            scan_agy(dbs[cid], cid, ag, events, info, cid == root_id)
+        last = agy_ms(rec.get('last_modified_time'))
+        first = agy_ms(rec.get('last_user_input_time'))
+        for t in (first, last):
+            if t:
+                ag.start = t if ag.start is None else min(ag.start, t)
+                ag.end = t if ag.end is None else max(ag.end, t)
+        if cid != root_id:
+            parent = rec.get('parent_conversation_id')
+            ag.parent = parent if parent in rows else root_id
+            ag.type = rec.get('agent_name') or 'subagent'
+            ag.desc = clip(' '.join(str(rec.get('title') or '').split()) or ag.first_prompt or ag.type, 70)
+    main = agents[root_id]
+    if main.start is None:
+        return None
+    main.type = 'main'
+    for ag in agents.values():
+        if ag.start is None:
+            ag.start = ag.end = main.start
+    live = list(agents.values())
+    order = parents_first(main, [a for a in live if a.id != root_id], agents)
+    index = {a.id: i for i, a in enumerate(order)}
+    rec = rows[root_id]
+    title = ' '.join(str(rec.get('title') or '').split()) or clean_title(main.first_prompt) or \
+        ' '.join(str(rec.get('preview') or '').split())[:80] or 'Untitled chat'
+    cwd = agy_workspace(rec.get('workspace_uris'))
+    return finish_replay(root_id, title, cwd, 'No folder', order, index, events, info['prompts'], [],
+                         'antigravity', account, info['io'])
+
+
+def cursor_folder_path(name, root='/', windows=os.name == 'nt'):
+    """A real path from a Cursor project folder name ('Users-demo-Example',
+    or on Windows 'c-Users-Demo-sample', drive letter first): the longest
+    existing folder wins at each step; '' for an empty window."""
+    if not name or name == 'empty-window':
+        return ''
+    tokens = name.split('-')
+    cur, i = root, 0
+    if windows and len(tokens) > 1 and len(tokens[0]) == 1 and tokens[0].isalpha():
+        cur, i = tokens[0].upper() + ':\\', 1
+    while i < len(tokens):
+        found, j = '', len(tokens)
+        while j > i:
+            for seg in ('-'.join(tokens[i:j]), ' '.join(tokens[i:j]), '.'.join(tokens[i:j]), '_'.join(tokens[i:j])):
+                if seg and os.path.isdir(os.path.join(cur, seg)):
+                    found = seg
+                    break
+            if not found and not tokens[i] and j > i + 1 and os.path.isdir(
+                    os.path.join(cur, '.' + '-'.join(tokens[i + 1:j]))):
+                found = '.' + '-'.join(tokens[i + 1:j])
+            if found:
+                break
+            j -= 1
+        if not found:
+            return os.path.join(cur, '-'.join(t for t in tokens[i:] if t))
+        cur, i = os.path.join(cur, found), j
+    return cur
+
+
+CURSOR_QUERY_RE = re.compile(r'<user_query>\s*([\s\S]*?)\s*</user_query>')
+
+
+def cursor_text(text):
+    m = CURSOR_QUERY_RE.search(text or '')
+    raw = m.group(1) if m else re.sub(r'<([a-z_]+)>[\s\S]*?</\1>', ' ', text or '')
+    return ' '.join(re.sub(r'</?[A-Za-z_][^>]*>', ' ', raw).split())
+
+
+def file_times(path):
+    """(born ms, last written ms) of a file; its lines carry no time of their own."""
+    st = os.stat(path)
+    end = int(st.st_mtime * 1000)
+    born = getattr(st, 'st_birthtime', None)
+    start = int(born * 1000) if born else end
+    return min(start, end), end
+
+
+def scan_cursor(path, aid, agent, events, info, is_root):
+    """Fold one Cursor transcript in. Cursor writes no times: calls are spread
+    evenly between the file's birth and its last write, in order."""
+    start, end = file_times(path)
+    agent.start, agent.end = start, end
+    calls, prompts = [], []
+    with open(path, 'rb') as fh:
+        for n, raw in enumerate(fh):
+            if b'"tool_use"' not in raw and b'"role":"user"' not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                continue
+            content = (rec.get('message') or {}).get('content') or []
+            if rec.get('role') == 'user':
+                text = next((c.get('text') for c in content if isinstance(c, dict) and c.get('type') == 'text'), '')
+                text = cursor_text(text)
+                if text:
+                    prompts.append((n, text))
+                continue
+            for c in content:
+                if isinstance(c, dict) and c.get('type') == 'tool_use':
+                    calls.append((n, c.get('name') or 'tool', c.get('input')))
+    lines = max([n for n, _ in prompts] + [n for n, _, _ in calls] + [0]) + 1
+    at = lambda n: start + int((end - start) * n / lines)
+    for n, text in prompts:
+        if not agent.first_prompt:
+            agent.first_prompt = clip(text, 160)
+        if is_root:
+            info['prompts'].append(at(n))
+            info['io'].append((at(n), IN, 'prompt', clip(text, 70)))
+    for n, name, args in calls:
+        tool, detail, where = foreign_call(name, args)
+        agent.tools += 1
+        events.append((at(n), aid, tool, detail, where))
+        if isinstance(args, dict) and tool in ('Write', 'Edit') and isinstance(args.get('path') or args.get('file_path'), str):
+            target = args.get('path') or args.get('file_path')
+            info['io'].append((at(n), OUT, file_kind(target), clip(base_name(target), 60)))
+
+
+def cursor_model(home):
+    cfg = read_json(os.path.join(home, '.cursor', 'cli-config.json'), {}) or {}
+    model = (cfg.get('model') or {}) if isinstance(cfg, dict) else {}
+    return model.get('modelId') or '' if isinstance(model, dict) else ''
+
+
+def cursor_chats(home):
+    base = os.path.join(home, '.cursor', 'projects')
+    try:
+        folders = sorted(os.listdir(base))
+    except OSError:
+        return
+    model = cursor_model(home)
+    for folder in folders:
+        tdir = os.path.join(base, folder, 'agent-transcripts')
+        try:
+            ids = sorted(os.listdir(tdir))
+        except OSError:
+            continue
+        for cid in ids:
+            main = os.path.join(tdir, cid, cid + '.jsonl')
+            if not os.path.exists(main):
+                continue
+            subs = sorted(glob.glob(os.path.join(tdir, cid, 'subagents', '*.jsonl')))
+            # 'win-drive': Windows folder names resolved from their drive (11-21); re-reads old rows once.
+            sig = codex_sig([main] + subs) + [model, 'win-drive']
+            yield ('cursor:%s|%s' % (folder, cid), sig, cid,
+                   lambda c=cid, m=main, s=subs, f=folder: index_cursor_chat(c, m, s, f, model))
+
+
+def index_cursor_chat(cid, main_path, subs, folder, model):
+    agents, events = {}, []
+    info = {'prompts': [], 'sends': [], 'io': []}
+    main = agents[cid] = Agent(cid)
+    scan_cursor(main_path, cid, main, events, info, True)
+    main.type = 'main'
+    main.model = model
+    for path in subs:
+        sid = os.path.basename(path)[:-6]
+        ag = agents[sid] = Agent(sid)
+        scan_cursor(path, sid, ag, events, info, False)
+        ag.parent, ag.type, ag.model = cid, 'subagent', model
+        ag.desc = ag.first_prompt or 'Subagent'
+    order = parents_first(main, [a for a in agents.values() if a.id != cid], agents)
+    index = {a.id: i for i, a in enumerate(order)}
+    title = clean_title(main.first_prompt) or 'Untitled chat'
+    cwd = cursor_folder_path(folder)
+    return finish_replay(cid, title, cwd, 'No folder', order, index, events, info['prompts'], [], 'cursor',
+                         'default', info['io'])
+
+
+# ---- Remotes ----------------------------------------------------------------
+
+SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+
+
+def remote_wait(health, now):
+    """Seconds a remote is still left alone after its failed pulls, or 0."""
+    fails = health.get('fails') if isinstance(health, dict) else 0
+    if not isinstance(fails, int) or fails <= 0:
+        return 0.0
+    at = health.get('at')
+    if not isinstance(at, (int, float)):
+        return 0.0
+    wait = min(BACKOFF_MOST, BACKOFF_FIRST * 2 ** min(fails - 1, 16))
+    return max(0.0, wait - (now - at / 1000.0))
+
+
+class Remote:
+    """One ssh pull: run the indexer there, then fetch what changed."""
+
+    def __init__(self, alias, out, script, budget):
+        self.alias = alias
+        self.dir = os.path.join(out, 'remote', alias)
+        self.script = script
+        self.budget = budget
+        self.began = time.time()
+        self.error = None
+        self.health = read_json(os.path.join(self.dir, 'health.json'), {}) or {}
+        # Not pulled this run: its last pull failed too recently.
+        self.resting = False
+        self.manifest = None
+        self.host = None
+        self.out_dir = None
+        self.summary = None
+        self.thread = threading.Thread(target=self.run_remote)
+        self.thread.daemon = True
+
+    def left(self):
+        return self.budget - (time.time() - self.began)
+
+    def start(self):
+        """Begin the pull, unless the last ones failed too recently to try again."""
+        wait = remote_wait(self.health, time.time())
+        if wait > 0:
+            self.resting = True
+            self.error = clip('%s; next try in %d min' % (
+                self.health.get('error') or 'last pull failed', max(1, int(math.ceil(wait / 60)))), 160)
+            return
+        self.thread.start()
+
+    def note_health(self):
+        """Count this pull's failure, or clear the count once one succeeds."""
+        if self.error:
+            health = {'fails': int(self.health.get('fails') or 0) + 1, 'at': int(time.time() * 1000),
+                      'error': self.error}
+        else:
+            health = {'fails': 0, 'at': int(time.time() * 1000)}
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            write_json(os.path.join(self.dir, 'health.json'), health)
+        except OSError:
+            pass
+        self.health = health
+
+    def run_remote(self):
+        try:
+            with open(self.script, 'rb') as fh:
+                code = fh.read()
+            # macOS ships python3 only; Windows often has python only.
+            for python in ('python3', 'python'):
+                proc = subprocess.Popen(SSH + [self.alias, python, '-', '--local-only', '--emit-manifest'],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    out, err = proc.communicate(code, timeout=max(5.0, self.left()))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    self.error = 'timed out after %ds' % int(self.budget)
+                    return
+                missing = proc.returncode in (9009, 127) or re.search(
+                    rb'not found|not recognized|was not found', err or b'') and not out
+                if not missing:
+                    break
+            if proc.returncode != 0:
+                tail = (err or out or b'').decode('utf-8', 'replace').strip().splitlines()
+                self.error = clip(tail[-1] if tail else 'exit %d' % proc.returncode, 160)
+                return
+            lines = out.decode('utf-8', 'replace').strip().splitlines()
+            for line in lines[-3:]:
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(data, dict) and 'manifest' in data:
+                    self.manifest = data['manifest']
+                    self.host = data.get('host')
+                    self.out_dir = data.get('out')
+                elif isinstance(data, dict) and 'sessions' in data:
+                    self.summary = data
+            if not isinstance(self.manifest, dict) or not self.out_dir:
+                self.error = 'no manifest from the remote run'
+        except Exception as err:
+            self.error = clip(str(err), 160)
+
+    def fetch(self):
+        """Pull sessions.json and the replay files that changed."""
+        os.makedirs(os.path.join(self.dir, 'replay'), exist_ok=True)
+        state = read_json(os.path.join(self.dir, 'state.json'), {}) or {}
+        have = state.get('manifest') or {}
+        want = ['sessions.json']
+        for rid, sig in sorted(self.manifest.items()):
+            if not SAFE_ID.match(rid):
+                continue
+            if have.get(rid) != sig or not os.path.exists(os.path.join(self.dir, 'replay', rid + '.json')):
+                want.append('replay/' + rid + '.json')
+        if self.left() < 5:
+            raise RuntimeError('no time left to fetch')
+        # Names go on the command line (Windows cmd.exe allows ~8000 chars);
+        # a longer list fetches the whole folder, which is quick anyway.
+        names = want if len(want) <= 120 else ['sessions.json', 'replay']
+        errors = tempfile.TemporaryFile()
+        # A POSIX remote's shell takes single quotes; Windows' escaping of a
+        # double quote (\") reaches zsh as an unmatched one. cmd.exe wants double.
+        where = shlex.quote(self.out_dir) if self.out_dir.startswith('/') else '"%s"' % self.out_dir
+        proc = subprocess.Popen(SSH + [self.alias, 'tar', '-cf', '-', '-C', where] + names,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+        timer = threading.Timer(max(5.0, self.left()), proc.kill)
+        timer.start()
+        got = 0
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+                for member in tar:
+                    name = member.name.replace('\\', '/')
+                    while name.startswith('./'):
+                        name = name[2:]
+                    if not member.isfile():
+                        continue
+                    if name == 'sessions.json':
+                        dest = os.path.join(self.dir, 'sessions.json')
+                    elif name.startswith('replay/') and name.endswith('.json') and SAFE_ID.match(name[7:-5]):
+                        dest = os.path.join(self.dir, 'replay', name[7:])
+                    else:
+                        continue
+                    src = tar.extractfile(member)
+                    if src is None:
+                        continue
+                    with open(dest + '.tmp', 'wb') as fh:
+                        shutil.copyfileobj(src, fh)
+                    os.replace(dest + '.tmp', dest)
+                    got += 1
+            proc.wait()
+        finally:
+            timer.cancel()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        errors.seek(0)
+        err = errors.read()[-4000:].decode('utf-8', 'replace').strip()
+        errors.close()
+        if proc.returncode not in (0, None) and got == 0:
+            raise RuntimeError(clip(err.splitlines()[-1] if err else 'tar exit %s' % proc.returncode, 160))
+        arrived = sum(1 for n in want if os.path.exists(os.path.join(self.dir, *n.split('/'))))
+        if arrived < len(want):
+            missing = len(want) - arrived
+            say('remote %s: %d of %d files did not arrive' % (self.alias, missing, len(want)))
+        state = {'manifest': self.manifest, 'host': self.host, 'at': int(time.time() * 1000),
+                 'fetched': got}
+        write_json(os.path.join(self.dir, 'state.json'), state)
+        return got
+
+
+NEST_MAX = 16
+
+
+def link_work(rows, keep_refs=False):
+    """Each chat's place in the work: how deep it sits under the chats that
+    started or forked it, the chat at the top, and the chat it continues.
+
+    A chat continues another when the desktop app started it to pick that
+    chat's work up, or when a person's first prompts name an earlier chat (a
+    hand-off file, a pasted id). Of several named, the one that ended last
+    before it began. It may sit on another account or another machine: rows
+    from every machine are here."""
+    by_id = {r['id']: r for r in rows}
+    for r in rows:
+        # A machine indexed for another keeps its refs: the merge, which sees
+        # every machine's chats, matches them.
+        refs = (r.get('refs') if keep_refs else r.pop('refs', None)) or []
+        desk = DESKTOP.get(r['id']) or {}
+        if r.get('cont') and not desk:
+            continue
+        cont = None
+        if desk.get('handoff') and r.get('parent') in by_id:
+            cont = r['parent']
+        else:
+            best = None
+            for ref in refs:
+                other = by_id.get(LOCAL.get(ref, ref))
+                if other is None or other is r or (other.get('start') or 0) >= (r.get('start') or 0):
+                    continue
+                if best is None or (other.get('end') or 0) > (best.get('end') or 0):
+                    best = other
+            cont = best['id'] if best else None
+        if cont:
+            r['cont'] = cont
+            other = by_id[cont]
+            if other.get('account', 'default') != r.get('account', 'default') or other.get('tool') != r.get('tool'):
+                r['contAccount'] = '%s:%s' % (other.get('tool') or 'claude', other.get('account') or 'default')
+    for r in rows:
+        r.pop('depth', None)
+        r.pop('root', None)
+        seen, cur, depth = {r['id']}, r, 0
+        while depth < NEST_MAX:
+            up = cur.get('parent') or cur.get('fork')
+            if up not in by_id or up in seen:
+                break
+            seen.add(up)
+            cur, depth = by_id[up], depth + 1
+        if depth:
+            r['depth'] = depth
+            r['root'] = cur['id']
+
+
+def name_remote_account(row, names):
+    """A remote labels accounts from its own config.json, which may name none:
+    'acct-abcd' (a desktop account) or 'team' (a CLI folder). Name them as
+    this machine does, so one account reads the same from every machine."""
+    account = row.get('account')
+    if not isinstance(account, str) or not names:
+        return
+    if account.startswith('acct-'):
+        named = account_label(account[5:], names)
+        if not named.startswith('acct-'):
+            row['account'] = named
+    # 'default' is whatever ~/.claude signs in as on that machine: no guess.
+    elif account != 'default' and row.get('tool', 'claude') == 'claude' and isinstance(names.get(account), str):
+        row['account'] = clip(names[account], 40)
+
+
+def replay_cwd(path, rid, known, used):
+    """A replay's working folder; remembered by the file's size and mtime, so
+    an unchanged replay, here or pulled from a remote, is not opened again."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ''
+    old = known.get(rid)
+    if isinstance(old, list) and len(old) == 3 and old[0] == st.st_size and old[1] == st.st_mtime_ns:
+        used[rid] = old
+        return old[2]
+    try:
+        with open(path, 'rb') as fh:
+            found = CWD_RE.search(fh.read(4096))
+        cwd = json.loads('"' + found.group(1).decode('utf-8', 'replace') + '"') if found else ''
+    except Exception:
+        cwd = ''
+    used[rid] = [st.st_size, st.st_mtime_ns, cwd]
+    return cwd
+
+
+def merge_remote(remote, out, local_ids, names=None):
+    """Rows of the last good copy of this remote, with their replays in place."""
+    state = read_json(os.path.join(remote.dir, 'state.json'), {}) or {}
+    data = read_json(os.path.join(remote.dir, 'sessions.json'), {}) or {}
+    rows = [r for r in (data.get('sessions') or []) if isinstance(r, dict)
+            and isinstance(r.get('id'), str) and SAFE_ID.match(r['id']) and r['id'] not in local_ids]
+    kept = []
+    for row in rows:
+        src = os.path.join(remote.dir, 'replay', row['id'] + '.json')
+        dest = os.path.join(out, 'replay', row['id'] + '.json')
+        try:
+            st = os.stat(src)
+        except OSError:
+            continue
+        try:
+            dt = os.stat(dest)
+            same = dt.st_size == st.st_size and int(dt.st_mtime) == int(st.st_mtime)
+        except OSError:
+            same = False
+        if not same:
+            shutil.copy2(src, dest + '.tmp')
+            os.replace(dest + '.tmp', dest)
+        row.setdefault('host', state.get('host') or remote.alias)
+        row.setdefault('tool', 'claude')
+        row.setdefault('account', 'default')
+        name_remote_account(row, names)
+        kept.append(row)
+    return kept, state
+
+
+# ---- Main -------------------------------------------------------------------
+
+def main(argv):
+    home = os.path.expanduser('~')
+    projects = None
+    out = os.path.join(home, '.claude', 'swarm-visualizer')
+    only = None
+    local_only = False
+    emit_manifest = False
+    remotes = []
+    budget = REMOTE_BUDGET
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == '--projects':
+            projects = args.pop(0)
+        elif arg == '--out':
+            out = args.pop(0)
+        elif arg == '--session':
+            only = args.pop(0)
+        elif arg == '--local-only':
+            local_only = True
+        elif arg == '--emit-manifest':
+            emit_manifest = True
+        elif arg == '--remote':
+            remotes.append(args.pop(0))
+        elif arg == '--remote-timeout':
+            budget = float(args.pop(0))
+    os.makedirs(os.path.join(out, 'replay'), exist_ok=True)
+    began = time.time()
+
+    # Remotes run while this machine is indexed.
+    pulls = []
+    config = read_json(os.path.join(out, 'config.json'), {}) or {}
+    if not local_only:
+        for alias in list(remotes) + list(config.get('remotes') or []):
+            if isinstance(alias, str) and re.match(r'^[A-Za-z0-9_.@-]+$', alias) and alias not in [
+                    p.alias for p in pulls]:
+                pulls.append(Remote(alias, out, os.path.abspath(__file__), budget))
+        # A one-chat run ("Replay this chat") pulls nothing: waiting on a remote
+        # held the replay up to the whole remote budget. Its rows still come
+        # from the last pull below, so the index keeps them.
+        for pull in pulls:
+            if not only:
+                pull.start()
+
+    account_names = config.get('accounts') if isinstance(config.get('accounts'), dict) else {}
+    cache_path = os.path.join(out, 'cache.json')
+    cache = read_json(cache_path, {}) or {}
+    if cache.get('v') != VERSION:
+        cache = {}
+    desktop_used = load_desktop(home, cache.get('desktop'), account_names)
+    seen = cache.get('sessions', {})
+    fresh, done, skipped, failed = {}, 0, 0, 0
+    notes = []
+
+    def store(key, sig, result):
+        replay, summary = result
+        rid = summary['id']
+        path = os.path.join(out, 'replay', rid + '.json')
+        try:
+            write_json(path, replay)
+        except OSError as err:
+            # One locked replay must not cost the whole index; left out of
+            # the cache, it is written again on the next run.
+            say('replay %s not written: %s' % (rid, err))
+            fresh[key] = {'sig': None, 'summary': summary}
+            return
+        fresh[key] = {'sig': sig, 'summary': summary}
+
+    def reuse(key, sig, rid):
+        old = seen.get(key)
+        return bool(old and old.get('sig') == sig and (old.get('summary') is None or os.path.exists(
+            os.path.join(out, 'replay', rid + '.json'))))
+
+    for projects_dir, account in claude_homes(home, projects):
+        tag = 'claude:' + os.path.normcase(os.path.realpath(projects_dir)) + '|'
+        try:
+            folders = sorted(os.listdir(projects_dir))
+        except OSError:
+            folders = []
+        for folder in folders:
+            project_dir = os.path.join(projects_dir, folder)
+            if not os.path.isdir(project_dir):
+                continue
+            try:
+                names = os.listdir(project_dir)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith('.jsonl'):
+                    continue
+                sid = name[:-6]
+                key = tag + folder + '/' + sid
+                if only and sid != only:
+                    if key in seen:
+                        fresh[key] = seen[key]
+                    continue
+                sig = signature(project_dir, sid)
+                if reuse(key, sig, sid):
+                    fresh[key] = seen[key]
+                    skipped += 1
+                    continue
+                try:
+                    result = index_session(project_dir, folder, sid, account)
+                except Exception as err:  # one bad chat must not stop the run
+                    failed += 1
+                    say('skip %s: %s' % (key, err))
+                    continue
+                if result is None:
+                    fresh[key] = {'sig': sig, 'summary': None}
+                    continue
+                store(key, sig, result)
+                done += 1
+
+    codex_chats = 0
+    codex_meta = {}
+    for root, account, dirs, real in codex_homes(home):
+        cx = {'home': root, 'account': account, 'files': rollout_files(dirs),
+              'metaCache': (cache.get('codexMeta') or {}).get(real) or {}}
+        try:
+            chats, parents, threads, metas, db_error, reviews = plan_codex(cx)
+        except Exception as err:
+            failed += 1
+            say('skip codex home %s: %s' % (root, err))
+            continue
+        if db_error:
+            notes.append('%s: thread index unread (%s); used rollout headers' % (os.path.basename(root), db_error))
+        tag = 'codex:' + real + '|'
+        for root_id, members in chats.items():
+            key = tag + root_id
+            if only and root_id != only:
+                if key in seen:
+                    fresh[key] = seen[key]
+                continue
+            members.sort()
+            sig = codex_sig([cx['files'][m] for m in members], cx.get('items'))
+            sig.append(sum(len(reviews.get(m) or ()) for m in members))
+            sig.append(''.join(((cx['turns'].get(m) or {}).get('status') or '-')[:1] for m in members))
+            sig.append(len(cx['queued'].get(root_id) or ()))
+            if reuse(key, sig, root_id):
+                fresh[key] = seen[key]
+                skipped += 1
+                continue
+            try:
+                result = index_codex_chat(root_id, members, cx, parents, threads, metas, reviews)
+            except Exception as err:
+                failed += 1
+                say('skip %s: %s' % (key, err))
+                continue
+            if result is None:
+                fresh[key] = {'sig': sig, 'summary': None}
+                continue
+            store(key, sig, result)
+            done += 1
+        codex_chats += len(chats)
+        codex_meta[real] = cx.get('metaUsed') or {}
+
+    other_chats = 0
+    for source in (antigravity_chats, cursor_chats):
+        try:
+            found = list(source(home))
+        except Exception as err:
+            failed += 1
+            say('skip %s: %s' % (source.__name__, err))
+            continue
+        for key, sig, rid, compute in found:
+            other_chats += 1
+            if only and rid != only:
+                if key in seen:
+                    fresh[key] = seen[key]
+                continue
+            if reuse(key, sig, rid):
+                fresh[key] = seen[key]
+                skipped += 1
+                continue
+            try:
+                result = compute()
+            except Exception as err:
+                failed += 1
+                say('skip %s: %s' % (key, err))
+                continue
+            if result is None:
+                fresh[key] = {'sig': sig, 'summary': None}
+                continue
+            store(key, sig, result)
+            done += 1
+
+    # Links between chats are read from the desktop's records on every run:
+    # a chat's transcript may be unchanged while the chats around it are new.
+    best = {}
+    for v in fresh.values():
+        s = v.get('summary')
+        if s and (s['id'] not in best or s['end'] > best[s['id']]['end']):
+            best[s['id']] = s
+    known = set(best)
+    rows = []
+    for summary in best.values():
+        row = dict(summary)
+        sends = row.pop('sends', None) or {}
+        created_by = row.pop('createdBy', None)
+        forked_from = row.pop('forkedFrom', None)
+        row['host'] = HOST
+        row.setdefault('tool', 'claude')
+        row.setdefault('account', 'default')
+        desk = DESKTOP.get(row['id']) or {}
+        if desk.get('title'):
+            row['title'] = clip(desk['title'], 90)
+        # The desktop app knows the account a chat ran under; the folder it
+        # was read from does not (every desktop account writes ~/.claude).
+        if desk.get('account'):
+            row['account'] = desk['account']
+        elif row['tool'] == 'claude' and isinstance(account_names.get(row['account']), str):
+            # A CLI account folder (~/.claude-<name>) named in config.json
+            # "accounts" shares the name of the desktop account it signs in as.
+            row['account'] = clip(account_names[row['account']], 40)
+        for key in ('section', 'state', 'needs', 'side', 'pinned'):
+            if desk.get(key):
+                row[key] = desk[key]
+        for key in ('parent', 'fork'):
+            other = LOCAL.get(desk.get(key) or '')
+            if other and other in known and other != row['id']:
+                row[key] = other
+        if created_by in known and created_by != row['id']:
+            row.setdefault('parent', created_by)
+        if forked_from in known and forked_from != row['id']:
+            row.setdefault('fork', forked_from)
+        msgs = {}
+        for to, n in sends.items():
+            other = resolve_target(row['id'], to)
+            if other and other in known and other != row['id']:
+                msgs[other] = msgs.get(other, 0) + n
+        if msgs:
+            row['msgs'] = sorted(msgs.items(), key=lambda kv: -kv[1])[:24]
+        rows.append(row)
+    # A row lists only the messages its own chat sent; the pane shows a tie on
+    # both chats. (Copying it onto the receiver as well counted it twice.)
+    by_id = {r['id']: r for r in rows}
+    local_count = len(rows)
+    now = int(time.time() * 1000)
+    hosts = [{'name': HOST, 'ok': True, 'at': now, 'sessions': local_count}]
+
+    remote_notes = []
+    if pulls:
+        local_ids = set(by_id)
+        # Not pulled this run: each remote keeps the status its last pull left.
+        before = {}
+        if only:
+            last = read_json(os.path.join(out, 'sessions.json'), {}) or {}
+            before = {h.get('via'): h for h in (last.get('hosts') or []) if isinstance(h, dict)}
+        for pull in pulls:
+            if only and (before.get(pull.alias) or {}).get('error'):
+                pull.error = before[pull.alias]['error']
+            pulled = not only and not pull.resting
+            if pulled:
+                pull.thread.join(max(0.0, pull.left()) + 1)
+                if pull.thread.is_alive() and not pull.error:
+                    pull.error = 'timed out after %ds' % int(pull.budget)
+            if pulled and not pull.error:
+                try:
+                    pull.fetch()
+                except Exception as err:
+                    pull.error = clip(str(err), 160)
+            if pulled:
+                pull.note_health()
+            try:
+                got, state = merge_remote(pull, out, local_ids, account_names)
+            except Exception as err:
+                got, state = [], {}
+                pull.error = pull.error or clip(str(err), 160)
+            local_ids.update(r['id'] for r in got)
+            rows.extend(got)
+            entry = {'name': state.get('host') or pull.host or pull.alias, 'via': pull.alias,
+                     'ok': not pull.error, 'at': state.get('at'), 'sessions': len(got)}
+            if pull.error:
+                entry['error'] = pull.error
+                say('remote %s: %s (kept %d rows from the last pull)' % (pull.alias, pull.error, len(got)))
+            hosts.append(entry)
+            remote_notes.append({'name': pull.alias, 'ok': not pull.error, 'sessions': len(got),
+                                 'seconds': round(time.time() - pull.began, 1),
+                                 'indexed': (pull.summary or {}).get('indexed'),
+                                 **({'error': pull.error} if pull.error else {})})
+
+    # A row keeps the folder name it was indexed with, here or on another
+    # machine; naming it again from its replay's working folder lets a change
+    # to project_of reach every row without indexing anything again.
+    cwds = {}
+    known_cwds = cache.get('cwds') or {}
+    cwd_used = {}
+    for row in rows:
+        cwd = replay_cwd(os.path.join(out, 'replay', row['id'] + '.json'), row['id'], known_cwds, cwd_used)
+        if cwd:
+            row['project'] = project_of(cwd, '')
+            cwds[row['id']] = cwd
+    adopt_projects(rows, cwds)
+    one_spelling(rows)
+    link_work(rows, keep_refs=local_only)
+
+    rows.sort(key=lambda r: r.get('start') or 0, reverse=True)
+    index = {
+        'v': VERSION,
+        'generatedAt': now,
+        'sessions': rows,
+        'hosts': hosts,
+    }
+    write_json(os.path.join(out, 'sessions.json'), index)
+    write_json(cache_path, {'v': VERSION, 'sessions': fresh, 'codexMeta': codex_meta,
+                            'desktop': desktop_used, 'cwds': cwd_used})
+    if emit_manifest:
+        manifest = {}
+        for row in rows:
+            try:
+                st = os.stat(os.path.join(out, 'replay', row['id'] + '.json'))
+            except OSError:
+                continue
+            manifest[row['id']] = [int(st.st_mtime), st.st_size]
+        print(json.dumps({'manifest': manifest, 'host': HOST, 'out': os.path.abspath(out)},
+                         separators=(',', ':')))
+
+    def count(field):
+        tally = {}
+        for r in rows:
+            k = r.get(field) if field != 'account' else '%s:%s' % (r.get('tool'), r.get('account'))
+            tally[k] = tally.get(k, 0) + 1
+        return tally
+
+    summary = {'sessions': len(rows), 'indexed': done, 'unchanged': skipped,
+               'started': sum(1 for r in rows if r.get('parent')),
+               'forked': sum(1 for r in rows if r.get('fork')),
+               'messaging': sum(1 for r in rows if r.get('msgs')),
+               'nested': sum(1 for r in rows if (r.get('depth') or 0) > 1),
+               'continued': sum(1 for r in rows if r.get('cont')),
+               'acrossAccounts': sum(1 for r in rows if r.get('contAccount')),
+               'inSections': sum(1 for r in rows if r.get('section')),
+               'failed': failed, 'seconds': round(time.time() - began, 1),
+               'byTool': count('tool'), 'byHost': count('host'), 'byAccount': count('account'),
+               'codexChats': codex_chats}
+    if remote_notes:
+        summary['remotes'] = remote_notes
+    if notes:
+        summary['notes'] = notes[:6]
+    print(json.dumps(summary))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
