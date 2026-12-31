@@ -2,9 +2,38 @@
 
 Watch Claude Code agents work in a side pane. See which agents are running, how a workflow splits into stages, and which folders and tools each agent touches. Replay a session with the chats it started, or explore activity across projects on a map and calendar.
 
+This is an unofficial project. It is not made or endorsed by Anthropic, OpenAI, Google, or Cursor.
+
+## What you need
+
+- Claude Code 2.1.332 or later. Older versions leave the pane blank.
+- The Claude desktop app for History and replays, which are pictures. In a terminal the pane shows the live agents and the chat list as text.
+- Python 3 for Chats, History, and replays (`python3`, `python`, or `py -3` on your path). Install `zstd` as well to read compressed Codex rollouts.
+
+## Install
+
+```sh
+claude plugin marketplace add rossxo-m/claude-swarm-visualizer
+claude plugin install swarm-visualizer@claude-swarm-visualizer
+```
+
+A plugin installed this way also loads in the desktop app’s local sessions. To update, run these and restart Claude Code.
+
+```sh
+claude plugin marketplace update claude-swarm-visualizer
+claude plugin update swarm-visualizer@claude-swarm-visualizer
+```
+
+To remove it, run these. The index stays until you [delete it](#how-long-it-is-kept-and-how-to-delete-it).
+
+```sh
+claude plugin uninstall swarm-visualizer@claude-swarm-visualizer
+claude plugin marketplace remove claude-swarm-visualizer
+```
+
 ## Try it in one session
 
-Use a Claude Code build that supports mods and UI panes. The mod tests run on Claude Code 2.1.351. No npm install or build step is needed.
+No npm install or build step is needed.
 
 ```sh
 git clone https://github.com/rossxo-m/claude-swarm-visualizer.git
@@ -21,13 +50,15 @@ To work in another project, launch Claude from that project with the absolute pa
 | `/swarm chats` | Searchable sessions filtered by tool, machine, or account |
 | `/swarm history` | A project map and activity calendar |
 
+While the pane has focus in a replay or History, `p` plays or pauses, and `j` and `l` step back and forward.
+
 The `open` setting defaults to `always`. Choose `agents` to wait for the first agent or `command` to open the pane manually.
 
 ## History and privacy
 
-Live view works without an index. **Opening Chats or History automatically queues an index if it is missing or over 20 minutes old.** Replay also runs the indexer. The pane needs `python3` on your path for these features. Install `zstd` to read compressed Codex rollouts.
+Live view works without an index. **Opening Chats or History automatically queues an index if it is missing or over 20 minutes old.** Replay also runs the indexer.
 
-The indexer reads local records across accounts and projects, including Claude Code transcripts and desktop session records, Codex sessions and local databases, Cursor agent transcripts, and Antigravity conversations. It leaves the source records in place. To build or refresh the local index manually, run this from the clone.
+The indexer reads local records across accounts and projects, including Claude Code transcripts and desktop session records, Codex sessions and local databases, Cursor agent transcripts, and Antigravity conversations. It also reads the desktop app’s `claude_desktop_config.json` for the names of sidebar sections and pinned chats, and Cursor’s `cli-config.json` for the model name. It changes none of these, though SQLite may leave empty `-shm` and `-wal` files beside a database it opens. Transcripts in a folder set by `CLAUDE_CONFIG_DIR` are read too, and the folder is remembered. To build or refresh the local index manually, run this from the clone.
 
 ```sh
 python3 -I scripts/index_history.py --local-only
@@ -35,7 +66,7 @@ python3 -I scripts/index_history.py --local-only
 
 ### What the index keeps
 
-The index lives in `~/.claude/swarm-visualizer/`. It holds chat titles, the start of prompts and agent tasks, call descriptions, search text, URLs, file and folder names, session IDs, account labels, hostnames, and the names and times of tool calls. For Codex, Cursor, and Antigravity it also holds the name of the program each shell command ran. File contents, tool results, and whole commands are not kept. Filtering the view does not limit collection.
+The index lives in `~/.claude/swarm-visualizer/`. It holds chat titles, the start of prompts and agent tasks, call descriptions, search text, URLs, file and folder names, session IDs, account labels, the desktop app’s account and organization IDs, hostnames, and the names and times of tool calls. For Codex, Cursor, and Antigravity it also holds the name of the program each shell command ran. File contents, tool results, and whole commands are not kept. Filtering the view does not limit collection.
 
 - **Credentials.** A URL is stored without its user name, password, query, and fragment. A command’s leading `KEY=value` words are skipped. This is not a secret scanner: a secret in a prompt, a title, a description, search text, or the path of a URL is kept if it falls in the part that is stored. So is part of a password that contains an unescaped `/`.
 - **Access.** On macOS and Linux the folder is readable only by your account (folders `0700`, files `0600`), and each run tightens anything an older version left open. On Windows it takes the permissions of your user folder. Keep it out of shared folders and public backups.

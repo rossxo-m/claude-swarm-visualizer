@@ -4,7 +4,7 @@
 // strip: inputs on the left run into the chat at the centre, outputs on the
 // right run out of it. Pure: data in, SVG text out, no `$`.
 
-import { clip, esc } from './format'
+import { clip, esc, plural } from './format'
 import { MAIN_COLOR, SKIN, SPARK_CSS, TOOL_LOOK, claudeSparkSvg, panelSvg } from './graph'
 import type { ToolKind } from './graph'
 
@@ -38,6 +38,16 @@ const LOOK: Record<FlowKind, KindLook> = {
   file: { color: '#64748b', word: 'File', mark: 'M-.3-.55-.7 0l.4.55M.3-.55.7 0 .3.55' },
 }
 
+/** What one of each is called where they are counted. */
+const NOUN: Record<FlowKind, string> = {
+  prompt: 'prompt',
+  queued: 'queued message',
+  chat: 'chat',
+  proposal: 'proposed chat',
+  doc: 'document',
+  file: 'file',
+}
+
 export const kindWord = (kind: FlowKind): string => LOOK[kind].word
 export const kindColor = (kind: FlowKind): string => LOOK[kind].color
 
@@ -67,7 +77,7 @@ export function flowSentence(items: readonly FlowItem[]): string {
   const c = flowCounts(items)
   const say = (side: Record<FlowKind, number>) =>
     KINDS.filter(k => side[k] > 0)
-      .map(k => `${side[k]} ${LOOK[k].word.toLowerCase()}${side[k] === 1 ? '' : 's'}`)
+      .map(k => plural(side[k], NOUN[k]))
       .join(', ')
   const parts = [say(c.in) && `In: ${say(c.in)}`, say(c.out) && `Out: ${say(c.out)}`].filter(Boolean)
   return parts.length > 0 ? parts.join('. ') : 'Nothing has come in or gone out yet'

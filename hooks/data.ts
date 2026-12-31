@@ -6,6 +6,8 @@
 import type { ToolKind } from './graph'
 import type { EngineInterface } from 'claude-code'
 
+import type { Activity } from '../types'
+
 import { dayOf, parseTidy } from './format'
 import { PALETTE, OTHER_COLOR, colorKeyOf, colorOfAgentKey, MAIN_COLOR } from './graph'
 import { GOLD, pack } from './layout'
@@ -286,23 +288,44 @@ export async function loadIndex(
 }
 
 /** Runs the indexer; resolves what it printed, or why it failed. */
+// Windows often has only `python` or the `py` launcher, and its `python3` may
+// be a stand-in that says to visit the Store.
+const PYTHONS = [['python3'], ['python'], ['py', '-3']]
+const MISSING_RE = /ENOENT|not found|no such file|cannot find|not recognized/i
+
+/** Runs a script with the first Python there is; undefined when there is none. */
+async function runPython($: EngineInterface, argv: string[]) {
+  for (const python of PYTHONS) {
+    try {
+      const ran = await $.process.run([...python, ...argv], { timeoutMs: 590_000 })
+      const isMissing = ran.exitCode === 127 || ran.exitCode === 9009 || (ran.exitCode !== 0 && /was not found/.test(ran.stderr))
+      if (!isMissing) return ran
+    } catch (err) {
+      if (!(err instanceof Error && MISSING_RE.test(err.message))) throw err
+    }
+  }
+  return undefined
+}
+
 export async function runIndexer(
   $: EngineInterface,
   sessionId?: string,
 ): Promise<{ isOk: true; sessions: number } | { isOk: false; note: string }> {
-  const argv = ['python3', '-I', `${$.plugin.root}/scripts/index_history.py`]
+  const argv = ['-I', `${$.plugin.root}/scripts/index_history.py`]
   if (sessionId) argv.push('--session', sessionId)
   try {
-    const ran = await $.process.run(argv, { timeoutMs: 590_000 })
+    const ran = await runPython($, argv)
+    if (!ran) return { isOk: false, note: 'Python 3 was not found' }
     if (ran.exitCode !== 0) {
-      return { isOk: false, note: (ran.stderr || ran.stdout).trim().split('\n').pop()?.slice(0, 160) ?? 'failed' }
+      const said = (ran.stderr || ran.stdout).trim().split('\n').pop()?.slice(0, 160)
+      return { isOk: false, note: said || `it stopped without a word (exit ${ran.exitCode})` }
     }
     const last = ran.stdout.trim().split('\n').pop() ?? '{}'
     const out = JSON.parse(last) as { sessions?: number }
     dropIndex()
     return { isOk: true, sessions: out.sessions ?? 0 }
   } catch (err) {
-    return { isOk: false, note: err instanceof Error ? err.message.slice(0, 160) : 'could not run python3' }
+    return { isOk: false, note: (err instanceof Error && err.message.slice(0, 160)) || 'Python could not be run' }
   }
 }
 
@@ -864,4 +887,18 @@ export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): H
 
   historyModel = { rows, by, firstDay: first, days, folders, folderOf, at, dot, order, links, totals, marks }
   return historyModel
+}
+
+/** An agent's activity once a call of its begins; `shows`: whether the tool is named on screen. */
+export function callBegan(one: Activity = { calls: 0 }, tool: string, shows: boolean): Activity {
+  const next = { ...one, calls: one.calls + 1 }
+  return shows ? { ...next, open: [...(one.open ?? []), tool], current: tool } : next
+}
+
+/** And once one ends: another of its calls may still be running. */
+export function callEnded(one: Activity = { calls: 1 }, tool: string, shows: boolean, now: number): Activity {
+  if (!shows) return { ...one, lastAt: now }
+  const open = [...(one.open ?? [])]
+  if (open.includes(tool)) open.splice(open.lastIndexOf(tool), 1)
+  return { ...one, open, current: open[open.length - 1], last: tool, lastAt: now }
 }

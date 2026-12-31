@@ -74,7 +74,7 @@ test('the strip puts what waits first, counts code files, and the spark thinks o
   expect(agy.includes('class="sw"')).toBe(false)
   expect(agy.includes('M0-.72.72 0 0 .72-.72 0Z')).toBe(true)
   expect(agy.includes('#60a5fa')).toBe(true)
-  expect(flowSentence(items)).toBe('In: 1 you, 1 queued, 3 documents, 2 files. Out: 1 proposed chat')
+  expect(flowSentence(items)).toBe('In: 1 prompt, 1 queued message, 3 documents, 2 files. Out: 1 proposed chat')
 })
 
 test('a replay shows only what had flowed by the playhead', async () => {

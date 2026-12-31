@@ -1,0 +1,112 @@
+import { expect, test } from 'claude-code/testing'
+
+import { callBegan, callEnded, runIndexer } from '../hooks/data'
+
+// The test runner has timers; the mod's own type set does not declare them.
+declare function setTimeout(run: () => void, ms: number): unknown
+
+const NOW = 1_795_000_000_000
+const PANE = {
+  plugin: 'swarm-visualizer',
+  component: 'Pane',
+  requestId: 'swarm',
+  surface: 'desktop',
+  props: { title: 'Swarm', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+type Stub = (event: string, hook: (...a: any[]) => unknown) => void
+
+const agent = (id: string, status: string) => ({
+  id,
+  type: 'researcher',
+  description: `Task of ${id}`,
+  label: `Task of ${id}`,
+  status,
+  tokenCount: 10,
+  tokenSamples: [],
+  startTime: NOW - 5000,
+})
+
+function engine(on: Stub, agents: object[]) {
+  on('command.register', () => ({ value: { command: 'swarm' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('agent.list', () => ({ value: agents }))
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: NOW }))
+  on('session.id', () => ({ value: 'live-session' }))
+  on('env.get', () => ({ value: '/home/test' }))
+  on('fs.exists', () => ({ value: false }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '{"sessions": 0}', stderr: '' } }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('session.end', (_: unknown, e: { sessionId: string }) => ({ sessionId: e.sessionId }))
+}
+
+async function appears(ui: { find: (q: any) => Promise<unknown> }, query: object): Promise<boolean> {
+  for (let i = 0; i < 100; i++) {
+    if ((await ui.find(query)) !== undefined) return true
+    await new Promise<void>(done => setTimeout(() => done(), 5))
+  }
+  return false
+}
+
+test("after /clear the old chat's agents stay out of the new one", async ($, on) => {
+  const listed = [agent('old-1', 'completed')]
+  engine(on as Stub, listed)
+  await $.session.end({ reason: 'clear', sessionId: 'before', resume: {} } as never)
+  // The engine lists it a while longer, beside the new chat's own.
+  listed.push(agent('new-1', 'running'))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount(PANE as never)
+  expect(await appears(ui, { type: 'Text', text: 'Task of new-1' })).toBe(true)
+  expect(await ui.find({ type: 'Text', text: 'Task of old-1' })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('an agent with two calls running shows the one still going', async () => {
+  // By hand: the test kit answers nothing else while a call is held.
+  const both = callBegan(callBegan(undefined, 'Bash', true), 'Read', true)
+  expect([both.current, both.calls]).toEqual(['Read', 2])
+  const one = callEnded(both, 'Read', true, NOW)
+  expect([one.current, one.last]).toEqual(['Bash', 'Read'])
+  expect(callEnded(one, 'Bash', true, NOW).current).toBe(undefined)
+  // The engine's own plumbing is counted, and never shown.
+  expect(callEnded(callBegan(one, 'ToolSearch', false), 'ToolSearch', false, NOW).current).toBe('Bash')
+})
+
+test('the indexer runs with whichever Python there is, and never fails without a word', async () => {
+  const tried: string[] = []
+  const run = (answer: (python: string) => { exitCode: number; stdout: string; stderr: string }) =>
+    runIndexer({
+      plugin: { root: '/plugin' },
+      process: {
+        run: async (argv: string[]) => {
+          tried.push(argv[0]!)
+          return answer(argv[0]!)
+        },
+      },
+    } as never)
+  const ok = { exitCode: 0, stdout: '{"sessions": 3}', stderr: '' }
+  const store = { exitCode: 9009, stdout: '', stderr: 'Python was not found; run without arguments to install' }
+
+  expect(await run(() => ok)).toEqual({ isOk: true, sessions: 3 })
+  expect(await run(python => (python === 'py' ? ok : store))).toEqual({ isOk: true, sessions: 3 })
+  const missing = await run(python => {
+    if (python !== 'python') throw new Error(`spawn ${python} ENOENT`)
+    return ok
+  })
+  expect(missing).toEqual({ isOk: true, sessions: 3 })
+  expect(tried).toEqual(['python3', 'python3', 'python', 'py', 'python3', 'python'])
+  expect(await run(() => store)).toEqual({ isOk: false, note: 'Python 3 was not found' })
+
+  // One that ran and failed is not run again under another name.
+  tried.length = 0
+  expect(await run(() => ({ exitCode: 137, stdout: '', stderr: '' }))).toEqual({
+    isOk: false,
+    note: 'it stopped without a word (exit 137)',
+  })
+  const late = await run(() => {
+    throw new Error('timed out')
+  })
+  expect(late).toEqual({ isOk: false, note: 'timed out' })
+  expect(tried).toEqual(['python3', 'python3'])
+})

@@ -1766,6 +1766,20 @@ class OddValueTest(HomeCase):
         self.assertEqual(os.listdir(self.home), [])
 
 
+class PastedPictureTest(HomeCase):
+    def test_a_prompt_with_a_picture_is_a_prompt(self):
+        picture = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'A' * 90000}}
+        self.write('.claude/projects/p/%s.jsonl' % A, {
+            'type': 'user', 'timestamp': '2026-12-01T10:00:00.000Z', 'cwd': '/w/app', 'turnOrigin': 'human',
+            'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Fix this screen'}, picture]}}, {
+            'type': 'user', 'timestamp': '2026-12-01T10:00:09.000Z', 'message': {'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'x' * 90000}]}})
+        self.run_main()
+        replay = ih.read_json(os.path.join(self.out, 'replay', A + '.json'))
+        self.assertEqual((replay['title'], replay['prompts'], replay['end'] - replay['start']), ('Fix this screen', [0], 9000))
+        self.assertEqual([x[2:4] for x in replay['io']], [['prompt', 'Fix this screen'], ['doc', 'Pasted image']])
+
+
 class LeftOutTest(HomeCase):
     """What a run could not read is said, and what it knew of it stays."""
 

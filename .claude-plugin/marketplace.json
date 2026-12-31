@@ -1,0 +1,12 @@
+{
+  "name": "claude-swarm-visualizer",
+  "description": "Claude Swarm Visualizer: live agent maps and session replay for Claude Code.",
+  "owner": { "name": "rossxo-m" },
+  "plugins": [
+    {
+      "name": "swarm-visualizer",
+      "source": "./",
+      "description": "Watch agents and tool calls in a live Claude Code pane. Replay indexed sessions and explore activity across projects."
+    }
+  ]
+}
