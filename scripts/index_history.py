@@ -1155,17 +1155,20 @@ def row_says(agent, is_assistant, rec, content):
         if rec.get('isApiErrorMessage') or stop == 'refusal':
             agent.last = 'failed'
         elif used:
-            agent.last = 'answered' if any(name in ANSWER_TOOLS for name in used) else 'open'
+            agent.last = 'handing' if any(name in ANSWER_TOOLS for name in used) else 'open'
         else:
             # Older transcripts carry no reason with an answer.
             agent.last = 'completed' if stop in (None, 'end_turn', 'stop_sequence') and any(texts) else 'open'
     elif any(isinstance(x, str) and x.startswith('[Request interrupted by user') for x in texts):
         agent.last = 'killed'
     else:
-        # An answer handed over stands once its call came back without an error.
         back = [b for b in blocks if b.get('type') == 'tool_result']
-        if agent.last != 'answered' or not back or any(b.get('is_error') for b in back):
-            agent.last = 'open'
+        call_back(agent, bool(back) and not any(b.get('is_error') for b in back))
+
+
+def call_back(agent, is_fine):
+    """A call came back: an answer handed over stands once its own did, without an error."""
+    agent.last = 'answered' if is_fine and agent.last in ('handing', 'answered') else 'open'
 
 
 def journal_ends(path):
@@ -1198,13 +1201,23 @@ def end_of(agent, info, journal):
         if agent.end is None or t >= agent.end - END_SLACK_MS:
             return status
     said = journal.get(agent.id) or agent.last
-    return {'answered': 'completed', 'open': '', '': ''}.get(said, said) or 'unknown'
+    return {'answered': 'completed', 'handing': '', 'open': ''}.get(said, said) or 'unknown'
+
+
+def first_text(content):
+    if isinstance(content, str):
+        return content
+    for block in content if isinstance(content, list) else ():
+        if isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
+            return block['text']
+    return ''
 
 
 def tells_end(raw, default_agent):
     """Whether a big row may say how an agent ended: a notice, or an agent call's
     own result, which names that agent (an agent's own rows each name itself)."""
-    return (b'"kind":"task-notification"' in raw
+    return (b'"kind":"task-notification"' in raw or b'"content":"<task-notification>' in raw
+            or b'"text":"<task-notification>' in raw
             or raw.count(b'"agentId":"') > (0 if default_agent == 'main' else 1))
 
 
@@ -1250,8 +1263,7 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                     ag = agents.get(aid)
                     if ag is not None and t is not None:
                         ag.end = max(ag.end or t, t)
-                        if ag.last != 'answered':
-                            ag.last = 'open'
+                        call_back(ag, b'"is_error":true' not in raw)
                 continue
             try:
                 rec = json.loads(raw)
@@ -1286,7 +1298,7 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                 # Nor is word that a task ended.
                 sender = origin_kind(rec)
                 noticed = sender == 'task-notification' or (
-                    not rec.get('origin') and isinstance(content, str) and content.startswith('<task-notification>'))
+                    not rec.get('origin') and first_text(content).startswith('<task-notification>'))
                 human = origin == 'human' or (
                     origin is None and sender in (None, 'human') and aid == 'main'
                     and isinstance(content, str) and not rec.get('isMeta') and not noticed)
@@ -1443,7 +1455,7 @@ def big_assistant_line(raw, default_agent, agents, events):
     for nm in TOOL_NAME_RE.findall(raw):
         name = nm.decode('utf-8', 'replace')
         if name in ANSWER_TOOLS:
-            ag.last = 'answered'
+            ag.last = 'handing'
         if name != 'SubagentHandback':
             ag.tools += 1
             events.append((t, aid, name, ''))
