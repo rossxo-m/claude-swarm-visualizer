@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.2 (2026-12-31)
+
+What the pane says about how agents ended.
+
+- A replay says how each Claude agent ended: Done, Failed or Stopped, read from
+  what the chat that started it was told, its workflow's journal, or its own
+  last row. With no word of it the replay says Unknown, never Done. A crowd's
+  groups count failed and stopped agents apart from those done.
+- Paused before an agent ends, a replay no longer colours it by how it will end.
+- The live pane, its summary, its minimised form and the picture's description
+  share one count: running, waiting, idle, failed, stopped, done, unknown.
+  Failed agents come first under Finished, and in the picture an idle agent no
+  longer looks finished.
+- Rows too tight for a status line carry a status mark. A reviewer's mark is an
+  eye: the old tick read as a pass.
+- A workflow agent that ends on an API error or a refusal shows as Failed.
+- A finished agent's run time no longer jumps back to its last tool call.
+- Notices that a task ended no longer count as prompts in older transcripts.
+- Index VERSION 17: every machine reindexes once, as after 0.5.1. Going from
+  0.5.0 straight to this version costs one reindex, not two.
+
 ## 0.5.1 (2026-12-31)
 
 Privacy fixes for the history index.

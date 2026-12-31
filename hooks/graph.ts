@@ -29,7 +29,7 @@ const STATUS_COLOR: Record<string, string> = {
 /** One colour for whatever runs now: its node's ring and its link. */
 export const ACCENT = '#3b82f6'
 
-/** A status in a word; anything not known reads Unknown. */
+/** A status in a word, for `wordOf`. */
 export const STATUS_WORDS: Record<string, string> = {
   running: 'Running',
   pending: 'Waiting',
@@ -41,7 +41,60 @@ export const STATUS_WORDS: Record<string, string> = {
   interrupted: 'Interrupted',
   idle: 'Idle',
   closed: 'Closed',
+  // A chat in another's replay: it stopped, which says nothing of how it went.
+  ended: 'Ended',
 }
+
+/** A status in a word; anything not known reads Unknown, never Done. */
+export const wordOf = (status: string | undefined): string => STATUS_WORDS[status ?? ''] ?? 'Unknown'
+
+const STATUS_GLYPH: Record<string, string> = {
+  running: '●',
+  pending: '◌',
+  waiting: '◌',
+  queued: '◌',
+  idle: '◐',
+  completed: '✓',
+  closed: '○',
+  ended: '○',
+  failed: '✕',
+  killed: '■',
+  interrupted: '■',
+}
+
+/** A status as one character, each telling without its colour. */
+export const glyphOf = (status: string | undefined): string => STATUS_GLYPH[status ?? ''] ?? '?'
+
+/** How many agents are in each state, every one of them in exactly one. */
+export type Tally = { running: number; waiting: number; idle: number; failed: number; stopped: number; done: number; unknown: number }
+
+const TALLIED: Record<string, keyof Tally> = {
+  running: 'running',
+  pending: 'waiting',
+  waiting: 'waiting',
+  queued: 'waiting',
+  idle: 'idle',
+  failed: 'failed',
+  killed: 'stopped',
+  interrupted: 'stopped',
+  completed: 'done',
+  closed: 'done',
+  ended: 'done',
+}
+
+/** The one count every sentence and picture about a set of agents uses. */
+export function tallyOf(list: Iterable<{ status?: string }>): Tally {
+  const n: Tally = { running: 0, waiting: 0, idle: 0, failed: 0, stopped: 0, done: 0, unknown: 0 }
+  for (const a of list) n[TALLIED[a.status ?? ''] ?? 'unknown']++
+  return n
+}
+
+/** `2 running · 1 failed · 3 done`: what is not nought, but for `always`. */
+export const tallyWords = (n: Tally, always: readonly (keyof Tally)[] = []): string =>
+  (Object.keys(n) as (keyof Tally)[])
+    .filter(k => n[k] > 0 || always.includes(k))
+    .map(k => `${n[k].toLocaleString('en-US')} ${k}`)
+    .join(' · ')
 
 /** Ten hues that hold apart on a dark or a light ground. */
 export const PALETTE = [
@@ -211,13 +264,14 @@ export function panelSvg(w: number, h: number, glowY = 0.45): string {
 
 /**
  * A mark for each role, drawn in a box from -1 to 1 with strokes alone: code
- * brackets build, a lens reads, a tick checks, a triangle directs. The marks
- * are the Codex Swarm Companion's, so a role looks the same in both.
+ * brackets build, a lens reads, an eye checks, a triangle directs. The marks
+ * are the Codex Swarm Companion's, so a role looks the same in both, but for
+ * the eye: a reviewer's tick read as a pass, even on one that had failed.
  */
 const ICON: Record<Role | 'chat' | 'main', string> = {
   implementer: 'M-.22-.5-.72 0-.22.5M.22-.5.72 0 .22.5',
   researcher: 'M-.6-.14a.46.46 0 1 0 .92 0a.46.46 0 1 0-.92 0M.2.2.68.68',
-  reviewer: 'M-.6.04-.2.46.62-.4',
+  reviewer: 'M-.78 0Q0-.74.78 0Q0 .74-.78 0ZM-.2 0a.2.2 0 1 0 .4 0a.2.2 0 1 0-.4 0',
   coordinator: 'M0-.6.62.44H-.62Z',
   other: 'M-.56-.42-.08 0-.56.42M.1.46H.62',
   chat: 'M0-.62V.62M-.54-.31.54.31M-.54.31.54-.31',
@@ -246,7 +300,8 @@ function ringOf(status: string): { stroke: string; cls: string; dash: string } {
   if (status === 'running') return { stroke: ACCENT, cls: '', dash: '' }
   if (status === 'failed' || status === 'killed' || status === 'interrupted') return { stroke: STATUS_COLOR[status]!, cls: '', dash: '' }
   const wait = status === 'pending' || status === 'waiting' || status === 'queued'
-  return { stroke: '#9ba1ab', cls: ' class="nr"', dash: wait ? ' stroke-dasharray="2.5 2.5"' : '' }
+  // Idle, its ring is half there: neither at work nor finished.
+  return { stroke: '#9ba1ab', cls: ' class="nr"', dash: wait ? ' stroke-dasharray="2.5 2.5"' : status === 'idle' ? ' stroke-dasharray="8 4"' : '' }
 }
 
 /**
@@ -366,7 +421,10 @@ export function stageOf(label: string): string {
 /** Past this many rows the tree folds more away; past it even then, a ring. */
 export const ROWS_MAX = 40
 
-const isBad = (status: string) => status === 'failed' || status === 'killed' || status === 'interrupted'
+export const isBad = (status: string): boolean => status === 'failed' || status === 'killed' || status === 'interrupted'
+
+/** Finished, and nothing to say about it: these fold away first. */
+const isFineEnd = (status: string): boolean => TALLIED[status] === 'done'
 
 /** Started earliest first; what has no start keeps its place ahead of the rest. */
 const byStart = (a: SwarmNode, b: SwarmNode) => (a.start ?? -1) - (b.start ?? -1)
@@ -424,25 +482,24 @@ function buildRows(nodes: readonly SwarmNode[], folding: Folding): SwarmNode[] {
   }
   const runs = group(runKey)
   const stages = group(stageKey)
-  const isDone = (list: readonly SwarmNode[]) => !list.some(m => isLive(m.status))
+  const isDone = (list: readonly SwarmNode[]) => !list.some(m => ['running', 'waiting', 'idle'].includes(TALLIED[m.status] ?? ''))
   const dots = (list: readonly SwarmNode[]) => list.map(m => ({ id: m.id, status: m.status, label: m.label }))
   const named = (list: readonly SwarmNode[]) =>
-    list.slice(0, 12).map(m => `\n${STATUS_WORDS[m.status] ?? m.status}: ${m.label}`).join('') + (list.length > 12 ? `\nand ${list.length - 12} more` : '')
+    list.slice(0, 12).map(m => `\n${wordOf(m.status)}: ${m.label}`).join('') + (list.length > 12 ? `\nand ${list.length - 12} more` : '')
   /** A run's or a stage's row: its name, how many of its agents are done, and what the rest do. */
   const head = (id: string, parent: string | undefined, name: string, list: readonly SwarmNode[], fold?: readonly SwarmNode[]): SwarmNode => {
-    const live = list.filter(m => isLive(m.status)).length
-    const failed = list.filter(m => isBad(m.status)).length
-    const done = list.length - live - failed
-    const words = [live > 0 ? `${live} running` : '', failed > 0 ? `${failed} failed` : ''].filter(Boolean)
+    const n = tallyOf(list)
+    const { done } = n
+    const words = tallyWords({ ...n, done: 0 })
     return {
       id,
       parent,
       label: `${name} ${done}/${list.length}`,
-      sub: words.join(' · ') || 'Done',
-      status: live > 0 ? 'running' : failed > 0 ? 'failed' : 'completed',
-      tip: [`${name}: ${done} of ${list.length} done`, ...words].join(', ') + (fold ? named(fold) : ''),
+      sub: words || 'Done',
+      status: n.running > 0 ? 'running' : n.waiting > 0 ? 'waiting' : n.failed > 0 ? 'failed' : n.stopped > 0 ? 'killed' : n.idle > 0 ? 'idle' : n.unknown > 0 ? 'unknown' : 'completed',
+      tip: `${name}: ${done} of ${list.length} done${words ? ` · ${words}` : ''}` + (fold ? named(fold) : ''),
       start: list[0]!.start,
-      isQuiet: live === 0 && failed === 0,
+      isQuiet: words === '',
       ...(fold ? { fold: dots(fold) } : {}),
     }
   }
@@ -472,7 +529,7 @@ function buildRows(nodes: readonly SwarmNode[], folding: Folding): SwarmNode[] {
   }
   for (const node of nodes) {
     if (node.run === undefined) {
-      const isFine = !isLive(node.status) && !isBad(node.status)
+      const isFine = isFineEnd(node.status)
       if (folding.gather && isFine && !parents.has(node.id)) {
         gathered.push(node)
         continue
@@ -507,7 +564,7 @@ function buildRows(nodes: readonly SwarmNode[], folding: Folding): SwarmNode[] {
     if (isFlat && isFolded) continue
     // Folded, a failure still has a row of its own.
     if (isFolded && !(stageDone && isBad(node.status))) continue
-    const isFine = !isLive(node.status) && !isBad(node.status)
+    const isFine = isFineEnd(node.status)
     out.push({
       ...node,
       parent: isFlat ? run : stage,
@@ -649,8 +706,6 @@ function stageSvg(x: number, y: number, r: number, status: string): string {
   )
 }
 
-const statusWord = (status: string) => STATUS_WORDS[status] ?? 'Unknown'
-
 /**
  * A handful of agents as rows off one trunk: hairline links with rounded
  * corners, the main loop on the left, names written right of each row.
@@ -720,8 +775,10 @@ function treeSvg(nodes: readonly SwarmNode[], o: SwarmOptions): string {
     const isHead = node.isStage === true || node.isRun === true
     const isQuiet = node.isQuiet === true
     // A short row: its name alone, and its dots, if any, right after it.
-    const sub = !hasSub || isQuiet || node.fold ? '' : clip(isHead ? (node.sub ?? '') : `${statusWord(node.status)} · ${node.sub ?? node.kind ?? ''}`, chars + 2)
-    const name = clip(node.label, isQuiet && node.fold ? Math.min(chars, 26) : chars)
+    const sub = !hasSub || isQuiet || node.fold ? '' : clip(isHead ? (node.sub ?? '') : `${wordOf(node.status)} · ${node.sub ?? node.kind ?? ''}`, chars + 2)
+    // With no room for that line, one character ahead of the name says it.
+    const mark = !isQuiet && !sub ? glyphOf(node.status) : ''
+    const name = clip(node.label, isQuiet && node.fold ? Math.min(chars, 26) : mark ? Math.max(6, chars - 2) : chars)
     out.push(
       `<g><title>${esc(node.tip ?? node.label)}${isHead || node.tokens !== undefined ? '' : '\nInput context unavailable'}</title>`,
       node.isRun
@@ -732,7 +789,7 @@ function treeSvg(nodes: readonly SwarmNode[], o: SwarmOptions): string {
           : nodeSvg(x, y, r, colorOfAgentKey(node.kind ?? ''), node.kind ?? '', node.status),
       isQuiet
         ? `<text class="dim" x="${n1(tx)}" y="${n1(y + 3.5)}" font-size="10.5" fill="${INK}">${esc(name)}</text>`
-        : `<text class="ink" x="${n1(tx)}" y="${n1(sub || node.fold ? y - 1.5 : y + 4)}" font-size="11.5" font-weight="600" fill="${INK}">${esc(name)}</text>`,
+        : `<text class="ink" x="${n1(tx)}" y="${n1(sub || node.fold ? y - 1.5 : y + 4)}" font-size="11.5" font-weight="600" fill="${INK}">${mark ? `<tspan font-size="10" fill="${colorOfStatus(node.status)}">${mark}</tspan> <tspan>${esc(name)}</tspan>` : esc(name)}</text>`,
     )
     if (node.fold) {
       // Its agents as a strip of dots, as many as the row holds: under its
@@ -834,8 +891,9 @@ function radialSvg(nodes: readonly SwarmNode[], o: SwarmOptions): string {
     )
     // A name for each group, outside the ring at its middle.
     for (const g of L.groups ?? []) {
-      const running = g.members.filter(i => nodes[i - 1]!.status === 'running').length
-      out.push(groupLabelSvg(cx, cy, g.mid, g.outer * R + 10, w, g.name, String(g.members.length), running > 0 ? ` · ${running} running` : ''))
+      const n = tallyOf(g.members.map(i => nodes[i - 1]!))
+      const bad = n.failed + n.stopped
+      out.push(groupLabelSvg(cx, cy, g.mid, g.outer * R + 10, w, g.name, String(g.members.length), n.running > 0 ? ` · ${n.running} running` : '', bad > 0 ? ` · ${bad} ${n.stopped === 0 ? 'failed' : n.failed === 0 ? 'stopped' : 'failed or stopped'}` : ''))
     }
   }
   if (band > 0) out.push(bandSvg(o, id => spot.get(id) ?? { x: cx, y: cy }))
@@ -847,14 +905,14 @@ function radialSvg(nodes: readonly SwarmNode[], o: SwarmOptions): string {
  * A crowd group's name and count, just outside the ring at the group's
  * middle, nudged inward where the panel's edge would cut it.
  */
-export function groupLabelSvg(cx: number, cy: number, mid: number, edge: number, w: number, name: string, lead: string, live: string): string {
+export function groupLabelSvg(cx: number, cy: number, mid: number, edge: number, w: number, name: string, lead: string, live: string, bad = ''): string {
   const cos = Math.cos(mid)
   const sin = Math.sin(mid)
   const anchor = cos > 0.3 ? 'start' : cos < -0.3 ? 'end' : 'middle'
   let x = cx + cos * edge
   const y = cy + sin * edge + (sin < -0.5 ? -6 : sin > 0.5 ? 10 : 0)
   const shown = clip(name, anchor === 'middle' ? 26 : 18)
-  const wide = Math.max(shown.length * 6.4, (lead.length + live.length) * 5.4)
+  const wide = Math.max(shown.length * 6.4, (lead.length + live.length + bad.length) * 5.4)
   if (anchor === 'start') x = Math.min(x, w - 8 - wide)
   else if (anchor === 'end') x = Math.max(x, 8 + wide)
   else x = Math.max(8 + wide / 2, Math.min(w - 8 - wide / 2, x))
@@ -862,7 +920,7 @@ export function groupLabelSvg(cx: number, cy: number, mid: number, edge: number,
     `<text class="ink hal" x="${n1(x)}" y="${n1(y - 1)}" text-anchor="${anchor}" font-size="11" font-weight="600" fill="${INK}">${esc(shown)}</text>` +
     `<text class="dim hal" x="${n1(x)}" y="${n1(y + 11)}" text-anchor="${anchor}" font-size="10" fill="${INK}">${esc(lead)}${
       live ? `<tspan fill="${ACCENT}">${esc(live)}</tspan>` : ''
-    }</text>`
+    }${bad ? `<tspan fill="${STATUS_COLOR.failed}">${esc(bad)}</tspan>` : ''}</text>`
   )
 }
 

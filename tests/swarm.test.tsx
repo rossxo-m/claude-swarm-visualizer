@@ -161,7 +161,7 @@ type Stub = (event: string, hook: (...a: any[]) => unknown) => void
 let opens = 0
 
 /** Stands for the engine: the clock, the agent list and the index on disk. */
-function engine(on: Stub, agents: AgentInfo[], index: { sessions?: string; runs?: string[][] } = {}) {
+function engine(on: Stub, agents: AgentInfo[], index: { sessions?: string; runs?: string[][]; now?: () => number } = {}) {
   opens = 0
   on('command.register', () => ({ value: { command: 'swarm' } }))
   on('ui.open', () => {
@@ -170,7 +170,7 @@ function engine(on: Stub, agents: AgentInfo[], index: { sessions?: string; runs?
   })
   on('agent.list', () => ({ value: agents }))
   on('clock.every', () => ({ value: undefined }))
-  on('clock.now', () => ({ value: NOW }))
+  on('clock.now', () => ({ value: index.now?.() ?? NOW }))
   on('session.id', () => ({ value: 'live-session' }))
   on('env.get', () => ({ value: '/home/test' }))
   on('fs.exists', (_: unknown, e: { path: string }) => ({
@@ -289,13 +289,18 @@ test("an agent's effort reads beside its model: what it was sent with, else what
   await ui.unmount()
 })
 
-test('an agent the engine has dropped from its list stays on the pane, done', async ($, on) => {
-  const list: AgentInfo[] = [RUNNING, FINISHED]
+test('an agent the engine has dropped from its list stays on the pane, as it ended', async ($, on) => {
+  const list: AgentInfo[] = [RUNNING, FINISHED, { ...RUNNING, id: 'a3', description: 'Broke' }, { ...RUNNING, id: 'a4', description: 'Unseen' }]
   engine(on as Stub, list)
+  ;(on as Stub)('turn.complete', () => ({ text: '' }))
   ;(on as Stub)('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'wf-agent-2' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  // The engine forgets both: the finished one, and the running one as it ends.
+  // The engine forgets them all: the finished one, and the running ones as they end.
+  const ends = (agentId: string, reason: string) =>
+    ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: agentId, agentId, reason })
+  await ends('a1', 'end_turn')
+  await ends('a3', 'error')
   list.splice(0, list.length)
   // Any refresh will do; a workflow's spawn asks for one.
   await $.agent.spawn({
@@ -308,11 +313,69 @@ test('an agent the engine has dropped from its list stays on the pane, done', as
   } as never)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await appears(ui, { type: 'Text', text: /^3 agents$/ })).toBe(true)
+  expect(await appears(ui, { type: 'Text', text: /^5 agents$/ })).toBe(true)
   expect(await appears(ui, { type: 'Text', text: /^Map routes$/ })).toBe(true)
   expect(await appears(ui, { type: 'Text', text: /^Audit auth module$/ })).toBe(true)
   expect((await ui.find({ type: 'Text', text: /done$/ }))?.text).toBe('2 done')
+  expect(await appears(ui, { type: 'Text', text: /^1 failed$/ })).toBe(true)
+  // Its end was never seen: it does not pass for done.
+  expect(await appears(ui, { type: 'Text', text: /^1 unknown$/ })).toBe(true)
   expect((await ui.find({ type: 'Text', text: /active$/ }))?.text).toBe('1 active')
+  await ui.unmount()
+})
+
+test('a workflow agent whose turn ends in an error has failed; one stopped was stopped', async ($, on) => {
+  engine(on as Stub, [])
+  let n = 0
+  ;(on as Stub)('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: `wf-end-${++n}` }))
+  ;(on as Stub)('turn.complete', () => ({ text: '' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (const [reason, isAborted] of [['error', false], ['refusal', false], ['aborted', true], ['end_turn', false]] as const) {
+    await $.agent.spawn({
+      prompt: 'x', description: `one:${reason}`, subagentType: 'general-purpose', tool_use_id: `toolu_${reason}`, fork: false,
+      workflow: { runId: 'wf_ends', agentIndex: n },
+    } as never)
+    await ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted, turnId: `t${n}`, agentId: `wf-end-${n}`, reason })
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await appears(ui, { type: 'Text', text: /^2 failed$/ })).toBe(true)
+  expect(await appears(ui, { type: 'Text', text: /^1 stopped$/ })).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /done$/ }))?.text).toBe('1 done')
+  await ui.unmount()
+})
+
+test('minimised or whole, the pane counts each agent as what it is', async ($, on) => {
+  const states = ['running', 'idle', 'pending', 'failed', 'killed', 'completed']
+  engine(on as Stub, states.map((status, i) => ({ ...RUNNING, id: `s${i}`, description: `Agent ${status}`, status }) as AgentInfo))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const words = '1 running · 1 waiting · 1 idle · 1 failed · 1 stopped · 1 done'
+  const small = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'widget' }, surface: 'desktop' } as never)
+  expect(await appears(small, { type: 'Text', text: new RegExp(`^${words}$`) })).toBe(true)
+  await small.unmount()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await appears(ui, { type: 'Text', text: /^6 agents$/ })).toBe(true)
+  const map = (await ui.find({ type: 'Svg' })) as { props?: { alt?: string } } | undefined
+  expect(map?.props?.alt?.endsWith(`6 agents, ${words}`)).toBe(true)
+  for (const part of ['1 active', '1 waiting', '1 idle', '1 done', '1 failed', '1 stopped']) {
+    expect(await appears(ui, { type: 'Text', text: new RegExp(`^${part}$`) })).toBe(true)
+  }
+  await ui.unmount()
+})
+
+test('a finished agent keeps the time it ran, however long after its last tool call it ended', async ($, on) => {
+  const list = [{ ...RUNNING, startTime: NOW - 20_000 }]
+  let now = NOW - 19_000
+  engine(on as Stub, list, { now: () => now })
+  ;(on as Stub)('turn.complete', () => ({ text: '' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Read', file_path: '/x', agentId: 'a1' } as never)
+  now = NOW
+  await ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't', agentId: 'a1', reason: 'end_turn' })
+  list[0] = { ...list[0]!, status: 'completed' }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await appears(ui, { type: 'Text', text: /^20s$/ })).toBe(true)
   await ui.unmount()
 })
 

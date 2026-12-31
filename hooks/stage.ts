@@ -16,7 +16,7 @@ import type { Folder, HistoryModel, Prepared } from './data'
 import { clip, esc } from './format'
 import { historyTies } from './history-ties'
 import { dotsPath, shapesPath } from './stage-paths'
-import { ACCENT, MAIN_COLOR, TOOL_LOOK, PALETTE, SKIN, SPARK_CSS, STATUS_WORDS, claudeSparkSvg, colorKeyOf, colorOfAgentKey, foldGroups, groupLabelSvg, iconOf, panelSvg } from './graph'
+import { ACCENT, MAIN_COLOR, TOOL_LOOK, PALETTE, SKIN, SPARK_CSS, claudeSparkSvg, colorKeyOf, colorOfAgentKey, foldGroups, groupLabelSvg, iconOf, panelSvg, tallyOf, wordOf } from './graph'
 import { RING_MAX, TREE, layoutRadial, layoutTree, radialPath, treePath } from './layout'
 import {
   ACTION_KINDS,
@@ -388,7 +388,7 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
     const sp = p.spans[i]!
     if (sp.start > t) return 'pending'
     if (sp.end > t) return 'running'
-    return agents[i]!.status ?? 'completed'
+    return agents[i]!.status ?? 'unknown'
   }
 
   const shape = (i: number): string => {
@@ -410,7 +410,7 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
     const chars = clamp(Math.floor((W - tx - 10) / 6.3), 6, 40)
     const hasSub = TREE.pitch * S >= 25
     const kind = a.type === 'chat' ? 'started chat' : a.type
-    const sub = !hasSub ? '' : playing ? kind : `${STATUS_WORDS[statusAt(i)] ?? 'Unknown'} · ${kind}`
+    const sub = !hasSub ? '' : playing ? kind : `${wordOf(statusAt(i))} · ${kind}`
     return (
       `<text class="ink nm" x="${f(tx, 1)}" y="${f(sub ? y - 1.5 : y + 4, 1)}">${esc(clip(a.desc || a.type, chars))}</text>` +
       (sub ? `<text class="dim sb" x="${f(tx, 1)}" y="${f(y + 11, 1)}">${esc(clip(sub, chars + 2))}</text>` : '')
@@ -456,6 +456,8 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
       }
     }
     const state = playing ? (isRunning ? 'o' : 'a') : 'on'
+    // Paused, an agent still at work must not wear the colour it will end in.
+    const later = playing ? end : ''
     const style = vars.length > 0 ? ` style="${vars.join(';')}"` : ''
     if (d) {
       links.push(
@@ -467,7 +469,7 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
     // A new node glides in from a third of the way nearer the main loop.
     const glide = glides && !isRunning ? `;--gx:${f(-0.32 * L.x[i]! * S, 1)}px;--gy:${f(-0.32 * L.y[i]! * S, 1)}px` : ''
     const nodeStyle = vars.length > 0 || glide ? ` style="${vars.join(';')}${glide}"` : ''
-    nodes.push(`<g class="${state} t${k}${end}"${nodeStyle}><g class="gd">${shape(i)}${label(i)}</g></g>`)
+    nodes.push(`<g class="${state} t${k}${later}"${nodeStyle}><g class="gd">${shape(i)}${label(i)}</g></g>`)
   }
 
   // Messages between chats that are both in the picture: a stroke that runs
@@ -568,14 +570,17 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
     for (const g of L.groups ?? []) {
       let lead = `${g.members.length.toLocaleString('en-US')} agents`
       let live = ''
+      let bad = ''
       if (!playing) {
         const started = g.members.filter(i => p.spans[i]!.start <= t)
-        const running = started.filter(i => p.spans[i]!.end > t).length
+        const n = tallyOf(started.map(i => ({ status: statusAt(i) })))
         // Before a group's first agent starts, its size says more than "0 done".
-        if (started.length > 0) lead = `${started.length - running} done`
-        if (running > 0) live = ` · ${running} running`
+        if (started.length > 0) lead = n.unknown > 0 ? `${n.done} done · ${n.unknown} unknown` : `${n.done} done`
+        if (n.running > 0) live = ` · ${n.running} running`
+        if (n.failed > 0) bad = ` · ${n.failed} failed`
+        if (n.stopped > 0) bad += ` · ${n.stopped} stopped`
       }
-      body.push(groupLabelSvg(ox, oy, g.mid, g.outer * S + 10, W, g.name, lead, live))
+      body.push(groupLabelSvg(ox, oy, g.mid, g.outer * S + 10, W, g.name, lead, live, bad))
     }
   }
   body.push(...band, timeline.body)

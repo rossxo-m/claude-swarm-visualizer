@@ -88,7 +88,7 @@ try:
 except ImportError:  # pragma: no cover
     pathname2url = None
 
-VERSION = 16
+VERSION = 17
 MAX_EVENTS = 6000
 TS_RE = re.compile(rb'"timestamp":"([0-9T:\.\-]+)Z"')
 SKIP_PREFIXES = (b'{"type":"api-request', b'{"type":"queue-operation', b'{"type":"file-history',
@@ -921,7 +921,7 @@ def parents_first(main, rest, agents):
 
 class Agent:
     __slots__ = ('id', 'type', 'desc', 'model', 'start', 'end', 'tools', 'out', 'ctx',
-                 'tool_use_id', 'parent', 'seen_msgs', 'depth', 'first_prompt', 'status', 'effort')
+                 'tool_use_id', 'parent', 'seen_msgs', 'depth', 'first_prompt', 'status', 'effort', 'last')
 
     def __init__(self, aid):
         self.id = aid
@@ -940,7 +940,11 @@ class Agent:
         self.seen_msgs = set()
         self.depth = 0
         self.first_prompt = ''
+        # How it ended: completed, failed, killed, interrupted, closed, or
+        # unknown when nothing says. '' for a tool that never says.
         self.status = ''
+        # What a Claude agent's last row reads as: see `row_says`.
+        self.last = ''
 
 
 # ---- Claude Code ------------------------------------------------------------
@@ -1106,6 +1110,90 @@ def sent_effort(raw, agent):
         agent.effort = found.group(1).decode() if found.group(1) else int(found.group(2))
 
 
+# ---- How a Claude agent ended ------------------------------------------------
+# The agent's own transcript never says it in so many words. The chat that
+# started it is told (a task notification, or the Agent call's result), a
+# workflow's journal says it of each of its agents, and failing both, the last
+# row shows an answer, an API error, an interruption, or work cut off.
+
+END_WORDS = {'completed': 'completed', 'failed': 'failed', 'error': 'failed', 'killed': 'killed', 'stopped': 'killed'}
+# The calls an agent hands its answer over with, when it must not just say it.
+ANSWER_TOOLS = ('SubagentHandback', 'StructuredOutput')
+# The head of a notice alone: what follows its status is the agent's own words.
+NOTICE_RE = re.compile(r'<task-notification>((?:\s*<(task-id|tool-use-id|output-file|task-type)>[^<]*</\2>)+)'
+                       r'\s*<status>([a-z_]+)</status>')
+NOTICE_ID_RE = re.compile(r'<(?:task-id|tool-use-id)>\s*([^<\s]+)\s*</')
+# A word on an agent from before this long ahead of its last row is about an
+# earlier turn: it was sent back to work since.
+END_SLACK_MS = 5000
+
+
+def note_end(info, rid, t, word):
+    """Keep the newest word on how a task ended, by its id or its call's."""
+    status = END_WORDS.get(word) if isinstance(word, str) else None
+    ends = info.setdefault('ends', {})
+    if status and isinstance(rid, str) and t is not None and (rid not in ends or t >= ends[rid][0]):
+        ends[rid] = (t, status)
+
+
+def note_notices(info, text, t):
+    for m in NOTICE_RE.finditer(text):
+        for rid in NOTICE_ID_RE.findall(m.group(1)):
+            note_end(info, rid, t, m.group(3))
+
+
+def row_says(agent, is_assistant, rec, content):
+    """Read one row as if it were its agent's last."""
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    texts = [b.get('text') for b in blocks if b.get('type') == 'text'] if blocks else [content]
+    if is_assistant:
+        used = [b.get('name') for b in blocks if b.get('type') == 'tool_use']
+        stop = rec['message'].get('stop_reason')
+        if rec.get('isApiErrorMessage') or stop == 'refusal':
+            agent.last = 'failed'
+        elif used:
+            agent.last = 'answered' if any(name in ANSWER_TOOLS for name in used) else 'open'
+        else:
+            # Older transcripts carry no reason with an answer.
+            agent.last = 'completed' if stop in (None, 'end_turn', 'stop_sequence') and any(texts) else 'open'
+    elif any(isinstance(x, str) and x.startswith('[Request interrupted by user') for x in texts):
+        agent.last = 'killed'
+    elif agent.last != 'answered' or not any(b.get('type') == 'tool_result' for b in blocks):
+        agent.last = 'open'
+
+
+def journal_ends(path):
+    """agent id -> how it ended, by its workflow's journal."""
+    ends = {}
+    try:
+        with open(path, 'rb') as fh:
+            for raw in fh:
+                # Its results can be long; the row's kind and agent are all that count.
+                try:
+                    row = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get('agentId'), str):
+                    word = {'result': 'completed', 'failed': 'failed', 'started': ''}.get(row.get('type'))
+                    if word is not None:
+                        ends[row['agentId']] = word
+    except OSError:
+        pass
+    return ends
+
+
+def end_of(agent, info, journal):
+    """How a Claude agent ended, or 'unknown'."""
+    ends = info.get('ends') or {}
+    told = [ends[rid] for rid in (agent.id, agent.tool_use_id) if isinstance(rid, str) and rid in ends]
+    if told:
+        t, status = max(told)
+        if agent.end is None or t >= agent.end - END_SLACK_MS:
+            return status
+    said = journal.get(agent.id) or agent.last
+    return {'answered': 'completed', 'open': '', '': ''}.get(said, said) or 'unknown'
+
+
 def scan_file(path, default_agent, agents, events, owners, spawns, info):
     """Fold one transcript file into the session's agents and events."""
     try:
@@ -1148,6 +1236,8 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                     ag = agents.get(aid)
                     if ag is not None and t is not None:
                         ag.end = max(ag.end or t, t)
+                        if ag.last != 'answered':
+                            ag.last = 'open'
                 continue
             try:
                 rec = json.loads(raw)
@@ -1174,12 +1264,16 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
             if not isinstance(msg, dict):
                 continue
             content = msg.get('content')
+            row_says(ag, is_assistant, rec, content)
             if is_user:
                 origin = rec.get('turnOrigin')
                 # A transcript from before origins were stamped: a plain string
                 # turn of the main loop is a person's. A peer's message is not.
+                # Nor is word that a task ended.
                 human = origin == 'human' or (
-                    origin is None and aid == 'main' and isinstance(content, str) and not rec.get('isMeta'))
+                    origin is None and origin_kind(rec) in (None, 'human') and aid == 'main'
+                    and isinstance(content, str) and not rec.get('isMeta')
+                    and not content.startswith('<task-notification>'))
                 text = ''
                 has_image = False
                 if isinstance(content, str):
@@ -1192,6 +1286,12 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                             has_image = True
                         elif block.get('type') == 'text' and not text:
                             text = block.get('text') or ''
+                if not human and '<task-notification>' in text and (
+                        text.startswith('<task-notification>') or origin_kind(rec) == 'task-notification'):
+                    note_notices(info, text, t)
+                back = rec.get('toolUseResult')
+                if isinstance(back, dict):
+                    note_end(info, back.get('agentId'), t, back.get('status'))
                 if text and not ag.first_prompt and not text.startswith('<'):
                     ag.first_prompt = clip(text, 160)
                 if aid == 'main' and human and text:
@@ -1259,17 +1359,29 @@ def note_refs(text, info):
             refs.append(ref)
 
 
+def origin_kind(rec):
+    """What sent a row or a queued message: human, peer, task-notification..."""
+    return rec['origin'].get('kind') if isinstance(rec.get('origin'), dict) else None
+
+
 def queued_message(raw, default_agent, info):
-    """A queued_command attachment: the person's message, waiting its turn."""
+    """A queued_command attachment: the person's message, waiting its turn, or
+    word that a task ended."""
     try:
-        att = json.loads(raw).get('attachment') or {}
+        rec = json.loads(raw)
+        att = rec.get('attachment') or {}
     except Exception:
         return
-    if default_agent != 'main' or att.get('type') != 'queued_command':
+    if att.get('type') != 'queued_command':
         return
     t = ts_ms(att.get('timestamp') or '')
     text = att.get('prompt')
-    kind = (att.get('origin') or {}).get('kind')
+    kind = origin_kind(att)
+    if kind == 'task-notification' and isinstance(text, str):
+        note_notices(info, text, t if t is not None else ts_ms(rec.get('timestamp') or ''))
+        return
+    if default_agent != 'main':
+        return
     if t is None or not isinstance(text, str) or not text.strip():
         return
     if kind in (None, 'human'):
@@ -1312,8 +1424,11 @@ def big_assistant_line(raw, default_agent, agents, events):
         return
     ag.start = t if ag.start is None else min(ag.start, t)
     ag.end = t if ag.end is None else max(ag.end, t)
+    ag.last = 'open'
     for nm in TOOL_NAME_RE.findall(raw):
         name = nm.decode('utf-8', 'replace')
+        if name in ANSWER_TOOLS:
+            ag.last = 'answered'
         if name != 'SubagentHandback':
             ag.tools += 1
             events.append((t, aid, name, ''))
@@ -1412,6 +1527,7 @@ def index_session(project_dir, folder, sid, account='default'):
     events, owners, spawns = [], {}, {}
     info = {'prompts': [], 'sends': [], 'io': []}
     scan_file(main_path, 'main', agents, events, owners, spawns, info)
+    journal = {}
 
     if os.path.isdir(side_dir):
         for root, _dirs, files in os.walk(side_dir):
@@ -1419,6 +1535,9 @@ def index_session(project_dir, folder, sid, account='default'):
                 continue
             for name in sorted(files):
                 if not name.endswith('.jsonl'):
+                    continue
+                if name == 'journal.jsonl':
+                    journal.update(journal_ends(os.path.join(root, name)))
                     continue
                 aid = name[:-6]
                 if aid.startswith('agent-'):
@@ -1456,6 +1575,7 @@ def index_session(project_dir, folder, sid, account='default'):
             ag.desc = ag.desc or desc
         ag.type = ag.type or 'agent'
         ag.desc = ag.desc or ag.first_prompt or ag.type
+        ag.status = end_of(ag, info, journal)
     live = [a for a in agents.values() if a.start is not None]
     # Children after parents: a child never comes before the agent that started it.
     order = parents_first(main, [a for a in live if a.id != 'main'], agents)

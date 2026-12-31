@@ -145,7 +145,11 @@ export type ReplayAgent = {
   tools: number
   out: number
   ctx: number
-  /** A Codex agent's latest turn: completed, failed, interrupted, running, or closed by its coordinator. */
+  /**
+   * How it ended: completed, failed, killed or unknown for a Claude agent; a
+   * Codex agent's latest turn (interrupted and running too), or closed by its
+   * coordinator. Absent where the tool never says, and in an older index.
+   */
   status?: string
 }
 
@@ -553,6 +557,7 @@ function merge(root: Replay, parts: { replay: Replay; parentId: string }[]): Rep
         parent: i === 0 ? under : base + Math.max(0, a.parent),
         type: i === 0 ? 'chat' : a.type,
         desc: i === 0 ? replay.title : a.desc,
+        status: i === 0 ? (a.status ?? 'ended') : a.status,
         start: a.start + off,
         end: a.end + off,
       })

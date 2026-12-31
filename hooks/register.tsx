@@ -59,12 +59,17 @@ import {
   colorKeyOf,
   colorOfAgentKey,
   colorOfStatus,
+  glyphOf,
+  isBad,
   isLive,
   liveGraphHeight,
   meterSvg,
   stageOf,
   sparkSvg,
   swarmSvg,
+  tallyOf,
+  tallyWords,
+  wordOf,
   TOOL_LOOK,
 } from './graph'
 import type { SwarmNode, ToolKind } from './graph'
@@ -332,15 +337,31 @@ const toSwarm = (a: AgentInfo): SwarmAgent => ({
   costUsd: a.cost?.usd,
 })
 
+/** How an agent's turn ended: the engine calls an API error or a refusal a reason, not an abort. */
+const endedAs = (e: { isAborted?: boolean; reason?: string }): string =>
+  e.isAborted ? 'killed' : e.reason === 'error' || e.reason === 'refusal' ? 'failed' : 'completed'
+
+/**
+ * How and when each agent's latest turn ended, newest last. The engine drops an
+ * agent from its list seconds after it ends, sometimes before a refresh saw how.
+ */
+const outcomes = new Map<string, { status: string; at: number }>()
+const OUTCOMES_KEEP = 500
+
+function noteOutcome(id: string, status: string, at: number): void {
+  outcomes.delete(id)
+  outcomes.set(id, { status, at })
+  if (outcomes.size > OUTCOMES_KEEP) outcomes.delete(outcomes.keys().next().value as string)
+}
+
 async function refresh($: EngineInterface, now: number) {
   const list = await $.agent.list()
   const before = new Map((await read($, agents)).map(a => [a.id, a]))
-  const act = await read($, activity)
   const listed = list.map(info => {
     const a = toSwarm(info)
     if (!isLive(a.status) && a.status !== 'idle') {
       // Its run time stops at the moment it was first seen finished.
-      a.endedAt = before.get(a.id)?.endedAt ?? act[a.id]?.lastAt ?? now
+      a.endedAt = before.get(a.id)?.endedAt ?? outcomes.get(a.id)?.at ?? now
     }
     return a
   })
@@ -349,12 +370,13 @@ async function refresh($: EngineInterface, now: number) {
   const wf = (await read($, workflowAgents)).filter(a => !ids.has(a.id))
   for (const a of wf) ids.add(a.id)
   // The engine drops a finished subagent's task seconds after it ends: one
-  // seen before and gone from the list now is done, and stays on the pane.
+  // seen before and gone from the list now is over, and stays on the pane, as
+  // its last turn ended. When that was not seen, it does not pass for done.
   const dropped = [...before.values()]
     .filter(a => !ids.has(a.id))
     .map(a =>
       isLive(a.status) || a.status === 'idle'
-        ? { ...a, status: 'completed', endedAt: a.endedAt ?? act[a.id]?.lastAt ?? now }
+        ? { ...a, status: outcomes.get(a.id)?.status ?? 'unknown', endedAt: outcomes.get(a.id)?.at ?? now }
         : a,
     )
   const next = [...listed, ...wf, ...dropped]
@@ -727,27 +749,6 @@ const nextSpeed = (speed: number): number =>
 
 // ---- drawing: shared pieces -----------------------------------------------
 
-const STATUS_GLYPH: Record<string, string> = {
-  running: '●',
-  pending: '◌',
-  waiting: '◌',
-  idle: '◐',
-  completed: '✓',
-  failed: '✕',
-  killed: '✕',
-}
-const STATUS_WORD: Record<string, string> = {
-  interrupted: 'Interrupted',
-  closed: 'Closed',
-  running: 'Running',
-  pending: 'Queued',
-  waiting: 'Waiting',
-  idle: 'Idle',
-  completed: 'Done',
-  failed: 'Failed',
-  killed: 'Stopped',
-}
-
 function tabs(kit: Kit, mode: ViewMode, go: (mode: ViewMode) => void, aside?: RenderElement): RenderElement {
   const { Box, Button } = kit
   const at = mode === 'replay' ? 'chats' : mode
@@ -822,7 +823,7 @@ function liveNodes(list: SwarmAgent[]): SwarmNode[] {
       sub: a.type,
       status: a.status,
       tip: `${a.description || a.type}\n${a.type}${a.model || a.effort !== undefined ? ` · ${fmtModelEffort(a.model, a.effort)}` : ''}\n${
-        STATUS_WORD[a.status] ?? a.status
+        wordOf(a.status)
       }`,
       tokens: steppedTokens(a.tokenCount),
       start: a.startTime,
@@ -937,7 +938,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
   }))
   const running = list.filter(a => isLive(a.status) || a.status === 'idle')
   const done = list.filter(a => !isLive(a.status) && a.status !== 'idle')
-  const failed = done.filter(a => a.status === 'failed' || a.status === 'killed')
+  const tally = tallyOf(list)
   const cost = list.reduce((n, a) => n + (a.costUsd ?? 0), 0)
   const tokens = list.reduce((n, a) => n + a.tokenCount, 0)
   const main = act[MAIN]
@@ -952,13 +953,17 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
     ) : (
       <Box flexDirection="row" gap={2} flexWrap="wrap">
         <Text weight="semibold">{plural(list.length, 'agent')}</Text>
-        <Text color={running.length > 0 ? colorOfStatus('running') : undefined} dimColor={running.length === 0}>
-          {`${running.length} active`}
+        <Text color={tally.running > 0 ? colorOfStatus('running') : undefined} dimColor={tally.running === 0}>
+          {`${tally.running} active`}
         </Text>
-        <Text color={done.length > 0 ? colorOfStatus('completed') : undefined} dimColor={done.length === 0}>
-          {`${done.length - failed.length} done`}
+        {tally.waiting > 0 && <Text color={colorOfStatus('waiting')}>{`${tally.waiting} waiting`}</Text>}
+        {tally.idle > 0 && <Text dimColor>{`${tally.idle} idle`}</Text>}
+        <Text color={tally.done > 0 ? colorOfStatus('completed') : undefined} dimColor={tally.done === 0}>
+          {`${tally.done} done`}
         </Text>
-        {failed.length > 0 && <Text color={colorOfStatus('failed')}>{`${failed.length} failed`}</Text>}
+        {tally.failed > 0 && <Text color={colorOfStatus('failed')}>{`${tally.failed} failed`}</Text>}
+        {tally.stopped > 0 && <Text color={colorOfStatus('killed')}>{`${tally.stopped} stopped`}</Text>}
+        {tally.unknown > 0 && <Text dimColor>{`${tally.unknown} unknown`}</Text>}
         <Text dimColor>{`${fmtTokens(tokens)} tokens`}</Text>
         {cost > 0 && <Text dimColor>{fmtCost(cost)}</Text>}
       </Box>
@@ -975,7 +980,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       <Box flexDirection="column" borderStyle="round" borderColor={c} paddingX={1}>
         <Box flexDirection="row" justifyContent="space-between" gap={1}>
           <Box flexDirection="row" gap={1} flexShrink={1}>
-            <Text color={c}>{STATUS_GLYPH[a.status] ?? '●'}</Text>
+            <Text color={c}>{glyphOf(a.status)}</Text>
             <Text weight="semibold" wrap="truncate-end">
               {a.description || a.type}
             </Text>
@@ -995,7 +1000,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
               ? mine?.last
                 ? `Thinking · last ran ${fmtTool(mine.last)}`
                 : 'Thinking'
-              : (STATUS_WORD[a.status] ?? a.status)}
+              : wordOf(a.status)}
           </Text>
         )}
         {a.label && a.label !== a.description && (
@@ -1035,7 +1040,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between" gap={1}>
           <Box flexDirection="row" gap={1} flexShrink={1}>
-            <Text color={c}>{STATUS_GLYPH[a.status] ?? '✓'}</Text>
+            <Text color={c}>{glyphOf(a.status)}</Text>
             <Text wrap="truncate-end">{a.description || a.type}</Text>
           </Box>
           <Text dimColor tabular wrap="clip">
@@ -1051,7 +1056,8 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
 
   const isDense = running.length > 6
   const shownRunning = running.slice(0, isDense ? 16 : 6)
-  const shownDone = [...done].reverse().slice(0, 12)
+  // What went wrong first: the list is short, and that is what it is read for.
+  const shownDone = [...done].reverse().sort((a, b) => Number(isBad(b.status)) - Number(isBad(a.status))).slice(0, 12)
   // A screenful of calls, more on a taller pane: the pane scrolls past it.
   const calls = recent.filter(f => !isNoiseTool(f.tool)).slice(-fitCount(d.fit, 8, 60)).reverse()
 
@@ -1070,7 +1076,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
           mainTip: 'Main conversation',
           emptyText: 'Agents appear here as they start',
         }),
-        `Swarm graph: the main conversation with ${plural(list.length, 'agent')}, ${running.length} running`,
+        `Swarm graph: the main conversation with ${plural(list.length, 'agent')}${list.length > 0 ? `, ${tallyWords(tally)}` : ''}`,
         // Drawn in a frame, which is 300 pixels wide unless told: without a width the graph shrinks to fit.
         { height: graphH, width: px, isInteractive: true },
       )}
@@ -1086,10 +1092,10 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       {tiles.length > 0 && placeTiles(kit, tiles, d.fit.cols)}
       {shownRunning.length > 0 && (
         <Box flexDirection="column" gap={1}>
-          {heading(kit, 'Running')}
+          {heading(kit, tally.running === running.length ? 'Running' : 'Running, waiting or idle')}
           {shownRunning.map(isDense ? row : card)}
           {running.length > shownRunning.length && (
-            <Text dimColor>{`and ${running.length - shownRunning.length} more running`}</Text>
+            <Text dimColor>{`and ${running.length - shownRunning.length} more`}</Text>
           )}
         </Box>
       )}
@@ -1151,7 +1157,7 @@ function liveText(kit: Kit, d: LiveData): RenderElement {
       <Text color={MAIN_COLOR}>{`✻ Main${act[MAIN]?.current ? `  ▸ ${fmtTool(act[MAIN]!.current!)}` : ''}`}</Text>
       {rows.map(({ depth, a }) => (
         <Text color={colorOfStatus(a.status)} dimColor={!isLive(a.status)} wrap="truncate-end">
-          {`${'  '.repeat(depth)}${STATUS_GLYPH[a.status] ?? '●'} ${a.type} · ${clip(a.description, 32)}${
+          {`${'  '.repeat(depth)}${glyphOf(a.status)} ${a.type} · ${clip(a.description, 32)}${
             act[a.id]?.current ? `  ▸ ${fmtTool(act[a.id]!.current!)}` : ''
           }  ${runTime(a, now)}  ${fmtTokens(a.tokenCount)}`}
         </Text>
@@ -1987,14 +1993,15 @@ export const register: Register = (on, options) => {
     return ran
   })
 
-  // A workflow agent runs one turn: its end is the agent's end.
+  // How each agent's turn ended. A workflow agent runs one: its end is the agent's end.
   on('turn.complete', async ($, e, next) => {
     const id = e.agentId
     if (id !== undefined) {
       try {
+        const now = await $.clock.now()
+        const status = endedAs(e)
+        noteOutcome(id, status, now)
         if ((await read($, workflowAgents)).some(a => a.id === id && a.status === 'running')) {
-          const now = await $.clock.now()
-          const status = e.isAborted ? 'killed' : 'completed'
           await update($, workflowAgents, all =>
             all.map(a => (a.id === id ? { ...a, status, endedAt: now } : a)),
           )
@@ -2134,7 +2141,8 @@ export const register: Register = (on, options) => {
       const now = stored > 0 ? stored : await $.clock.now()
       // Minimized: the graph alone, read at a glance.
       if (isWidget) {
-        const running = list.filter(a => isLive(a.status)).length
+        const tally = tallyOf(list)
+        const words = tallyWords(tally, ['running', 'done'])
         return (
           <Box flexDirection="column">
             {picture(
@@ -2143,11 +2151,11 @@ export const register: Register = (on, options) => {
                 width: 200,
                 height: 140,
                 isCompact: true,
-                isMainActive: running > 0,
+                isMainActive: tally.running > 0,
               }),
-              `${plural(list.length, 'agent')}, ${running} running`,
+              `${plural(list.length, 'agent')}: ${words}`,
             )}
-            <Text dimColor size="footnote">{`${running} running · ${list.length - running} done`}</Text>
+            <Text dimColor size="footnote">{words}</Text>
           </Box>
         )
       }
