@@ -36,7 +36,8 @@ had pulled from others itself.
 Writes under the output folder (~/.claude/swarm-visualizer):
 
   sessions.json           one summary row per chat, newest first, plus the
-                          machines it covers ("hosts")
+                          machines it covers ("hosts") and the folders and
+                          tools its chats came from ("sources")
   replay/<chat>.json      that chat's agents and tool calls on a timeline
   cache.json              what was read last time, so unchanged chats are
                           skipped and unchanged desktop records, rollout
@@ -114,6 +115,8 @@ BACKOFF_MOST = 30 * 60.0
 MAX_PULL_REPLAY = 64 << 20
 MAX_PULL_INDEX = 256 << 20
 MAX_PULL = 2 << 30
+# And of what its run prints: a line of JSON with every chat's id and size.
+MAX_SAID = 64 << 20
 # How often a run saves what it has read so far, in seconds.
 SAVE_EVERY = 5.0
 # A big index takes a moment to write: at most one part in this many of the run.
@@ -136,6 +139,11 @@ def refuse_id(rid, where):
     say('skip %s chat: unsafe id %s' % (where, clip(ascii(rid), 60)))
 
 
+def time_or_none(ms):
+    """Epoch milliseconds between 1970 and the last year a calendar has, or None."""
+    return ms if isinstance(ms, (int, float)) and not isinstance(ms, bool) and 0 < ms < 253e12 else None
+
+
 def ts_ms(text):
     """ISO-8601 UTC text to epoch milliseconds, or None."""
     try:
@@ -143,7 +151,7 @@ def ts_ms(text):
             text = text[:-1]
         head, _, frac = text.partition('.')
         frac = (frac + '000')[:3]
-        return calendar.timegm(time.strptime(head, '%Y-%m-%dT%H:%M:%S')) * 1000 + int(frac)
+        return time_or_none(calendar.timegm(time.strptime(head, '%Y-%m-%dT%H:%M:%S')) * 1000 + int(frac))
     except Exception:
         return None
 
@@ -1353,6 +1361,10 @@ def copied_row(rec, t, agent, info):
         info.setdefault('forkedFrom', source)
     if t is not None:
         info['copiedTo'] = max(info.get('copiedTo') or t, t)
+    msg = rec.get('message') if isinstance(rec.get('message'), dict) else {}
+    for block in msg.get('content') if isinstance(msg.get('content'), list) else ():
+        if isinstance(block, dict) and block.get('type') == 'tool_use' and is_text(block.get('id')):
+            info.setdefault('copiedCalls', set()).add(block['id'])
     if is_text(rec.get('cwd')) and not info.get('cwd'):
         info['cwd'] = rec['cwd']
     if rec.get('type') == 'user' and not agent.first_prompt and isinstance(rec.get('message'), dict):
@@ -1502,11 +1514,11 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                 if tid:
                     owners[tid] = aid
                     if name in ('Agent', 'Task') and isinstance(inp, dict):
-                        spawns[tid] = (inp.get('subagent_type') or '', inp.get('description') or '')
+                        spawns[tid] = (text_or_none(inp.get('subagent_type')) or '', text_or_none(inp.get('description')) or '')
                 if t is not None:
                     events.append((t, aid, name, detail_of(name, inp),
                                    cli_of(name, inp.get('command') if isinstance(inp, dict) else None)
-                                   or dir_of(name, inp) or rec.get('cwd') or ''))
+                                   or dir_of(name, inp) or text_or_none(rec.get('cwd')) or ''))
                     flow = tool_io(name, inp)
                     if flow:
                         info['io'].append((t,) + flow)
@@ -1744,8 +1756,16 @@ def index_session(project_dir, folder, sid, account='default'):
     if copied_to is not None:
         if main.start is None:   # forked, and nothing said since
             main.start = main.end = copied_to
-        # An agent that ended before the fork was copied along with it.
-        old = {a.id for a in agents.values() if a is not main and a.end is not None and a.end <= copied_to}
+        # An agent that ended before the fork was copied along with it, and so
+        # was one that a copied call had started, and whatever that one started.
+        calls = info.get('copiedCalls') or set()
+        old = {a.id for a in agents.values() if a is not main and (
+            a.end is not None and a.end <= copied_to or a.tool_use_id in calls)}
+        grown = True
+        while grown:
+            more = {a.id for a in agents.values() if a is not main and a.id not in old and owners.get(a.tool_use_id) in old}
+            old |= more
+            grown = bool(more)
         for aid in old:
             del agents[aid]
         if old:
@@ -2012,7 +2032,7 @@ def load_codex_queue(root):
                         break
             except Exception:
                 pass
-            if isinstance(at, int):
+            if isinstance(at, int) and time_or_none(at):
                 queued.setdefault(tid, []).append((at, clip(text, 70) if text.strip() else 'Queued message'))
     except Exception:
         return {}
@@ -2170,7 +2190,7 @@ def db_item(item):
     out = {'type': kind}
     if kind == 'CommandExecution':
         out['command'] = item.get('command')
-        out['cwd'] = item.get('cwd')
+        out['cwd'] = text_or_none(item.get('cwd'))
         parsed = []
         for act in item.get('commandActions') or ():
             if isinstance(act, dict) and act.get('type') in DB_ACTIONS:
@@ -2220,8 +2240,8 @@ def db_lines(path, tid):
                 item = db_item(json.loads(raw))
             except Exception:
                 continue
-            at = began if isinstance(began, int) and began > 0 else created
-            if item is None or not isinstance(at, int) or at <= 0:
+            at = time_or_none(began) or time_or_none(created)
+            if item is None or at is None:
                 continue
             line = {'timestamp': iso_ms(at)[:-1] + 'Z', 'type': 'event_msg',
                     'payload': {'type': 'item_completed', 'item': item, 'started_at_ms': at}}
@@ -2242,7 +2262,7 @@ def db_meta(rec):
         except Exception:
             pass
     born = created_ms(rec, {})
-    meta = {'source': src, 'cwd': rec.get('cwd') or '', 'thread_source': rec.get('thread_source')}
+    meta = {'source': src, 'cwd': text_or_none(rec.get('cwd')) or '', 'thread_source': rec.get('thread_source')}
     if born:
         meta['timestamp'] = iso_ms(born)
     return meta
@@ -2279,7 +2299,7 @@ def codex_event(item):
     """(tool name, detail, folder) for one completed Codex item, or None."""
     kind = item.get('type')
     if kind == 'CommandExecution':
-        cwd = item.get('cwd')
+        cwd = text_or_none(item.get('cwd'))
         cmd = item.get('command')
         text = cmd[-1] if isinstance(cmd, list) and cmd else cmd
         return 'shell', shell_detail(item), cli_of('shell', text) or (cwd if isinstance(cwd, str) else '')
@@ -2409,7 +2429,7 @@ def scan_rollout(path, aid, agent, events, info, is_root, since=0, offset=0):
                 if not isinstance(item, dict):
                     return
                 at = payload.get('started_at_ms')
-                at = at if is_num(at) and at > 0 else t
+                at = time_or_none(at) or t
                 if kind == b'UserMessage':
                     text = ''
                     for block in item.get('content') or []:
@@ -2621,9 +2641,9 @@ def plan_codex(root):
 
 def created_ms(rec, meta):
     at = rec.get('created_at_ms')
-    if isinstance(at, int) and at > 0:
+    if isinstance(at, int) and time_or_none(at):
         return at
-    if isinstance(rec.get('created_at'), int) and rec['created_at'] > 0:
+    if isinstance(rec.get('created_at'), int) and time_or_none(rec['created_at'] * 1000):
         return rec['created_at'] * 1000
     return ts_ms(str(meta.get('timestamp') or '')) or 0
 
@@ -2685,7 +2705,7 @@ def index_codex_chat(root_id, members, home, parents, threads, metas, reviews):
     meta = metas.get(root_id) or {}
     db_title = ' '.join(str(rec.get('name') or '').split()) or ' '.join(str(rec.get('title') or '').split())
     title = db_title or clean_title(main.first_prompt) or 'Untitled chat'
-    cwd = rec.get('cwd') or meta.get('cwd') or ''
+    cwd = text_or_none(rec.get('cwd')) or text_or_none(meta.get('cwd')) or ''
     links = []
     for t, aid, to in info['sends']:
         other = resolve_target(root_id, to)
@@ -2826,7 +2846,7 @@ def agy_step_ms(payload):
     if not isinstance(secs, int) or secs <= 0:
         return None
     nanos = pb_get(stamp, [2])
-    return secs * 1000 + (nanos // 1000000 if isinstance(nanos, int) else 0)
+    return time_or_none(secs * 1000 + (nanos // 1000000 if isinstance(nanos, int) else 0))
 
 
 def agy_ms(text):
@@ -3113,7 +3133,7 @@ def scan_cursor(path, aid, agent, events, info, is_root):
             return
         for c in content:
             if isinstance(c, dict) and c.get('type') == 'tool_use':
-                calls.append((n, c.get('name') or 'tool', c.get('input')))
+                calls.append((n, text_or_none(c.get('name')) or 'tool', c.get('input')))
 
     with open(path, 'rb') as fh:
         read_rows(fh, fold, path)
@@ -3220,8 +3240,10 @@ class Remote:
         self.partial = False
         self.ids = set()
         self.held = []
-        # How many files are still to come, for the pane to say so.
+        # How many files are still to come, for the pane to say so, and the
+        # replays too big to: {id: what its manifest said of it}.
         self.late = 0
+        self.big = {}
         # The tools and accounts it had chats of, by its last copy and by this one.
         self.had = self.tools_of(read_json(os.path.join(self.dir, 'sessions.json')))
         self.has = set()
@@ -3263,17 +3285,30 @@ class Remote:
 
     def run_remote(self):
         try:
-            with open(self.script, 'rb') as fh:
-                code = fh.read()
             # macOS ships python3 only; Windows often has python only.
             for python in ('python3', 'python'):
-                proc = subprocess.Popen(SSH + [self.alias, python, '-', '--local-only', '--emit-manifest'],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                with open(self.script, 'rb') as code:
+                    proc = subprocess.Popen(SSH + [self.alias, python, '-', '--local-only', '--emit-manifest'],
+                                            stdin=code, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                words = last_words(proc.stderr)
+                late = threading.Event()
+                timer = threading.Timer(max(5.0, self.left()), lambda: (late.set(), proc.kill()))
+                timer.start()
                 try:
-                    out, err = proc.communicate(code, timeout=max(5.0, self.left()))
-                except subprocess.TimeoutExpired:
+                    out = bytearray()
+                    for part in iter(lambda: proc.stdout.read1(65536), b''):
+                        out += part
+                        if len(out) > MAX_SAID:
+                            self.error = 'its list of chats is too long'
+                            return
+                    proc.wait()
+                finally:
+                    timer.cancel()
                     proc.kill()
-                    proc.communicate()
+                    proc.wait()
+                    err = words()
+                    proc.stdout.close()
+                if late.is_set():
                     self.error = 'timed out after %ds' % int(self.budget)
                     return
                 missing = proc.returncode in (9009, 127) or re.search(
@@ -3290,7 +3325,7 @@ class Remote:
                     data = json.loads(line)
                 except Exception:
                     continue
-                if isinstance(data, dict) and 'manifest' in data:
+                if isinstance(data, dict) and isinstance(data.get('manifest'), dict):
                     self.manifest = data['manifest']
                     self.host = clip(data['host'], 60) if is_text(data.get('host')) else None
                     self.out_dir = text_or_none(data.get('out'))
@@ -3298,7 +3333,7 @@ class Remote:
                     self.held = data.get('held') if isinstance(data.get('held'), list) else []
                 elif isinstance(data, dict) and 'sessions' in data:
                     self.summary = data
-            if not isinstance(self.manifest, dict) or not self.out_dir:
+            if self.manifest is None or not self.out_dir:
                 self.error = 'no manifest from the remote run'
         except Exception as err:
             self.error = clip(str(err), 160)
@@ -3309,11 +3344,14 @@ class Remote:
         private_dir(os.path.join(self.dir, 'replay'))
         state = read_dict(os.path.join(self.dir, 'state.json'))
         have = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
+        big = state.get('big') if isinstance(state.get('big'), dict) else {}
         want = ['export.json']
         for rid, sig in sorted(self.manifest.items()):
             if not safe_id(rid):
                 continue
-            if have.get(rid) != sig or not os.path.exists(os.path.join(self.dir, 'replay', rid + '.json')):
+            if big.get(rid) == sig:
+                self.big[rid] = sig
+            elif have.get(rid) != sig or not os.path.exists(os.path.join(self.dir, 'replay', rid + '.json')):
                 want.append('replay/' + rid + '.json')
         if self.left() < 5:
             raise RuntimeError('no time left to fetch')
@@ -3336,7 +3374,7 @@ class Remote:
                 break
         if not came:
             raise RuntimeError(clip(stopped or 'nothing came', 160))
-        late = {name[7:-5] for name in want[1:] if name not in came}
+        late = {name[7:-5] for name in want[1:] if name not in came} - set(self.big)
         self.late = len(late)
         if stopped or late:
             say('remote %s: %d of %d files did not arrive%s' % (
@@ -3345,24 +3383,26 @@ class Remote:
         write_json(os.path.join(self.dir, 'state.json'), {
             'manifest': {k: v for k, v in self.manifest.items() if k not in late}, 'host': self.host,
             'at': int(time.time() * 1000) if 'export.json' in came else state.get('at'),
-            'fetched': len(came), 'late': len(late)})
+            'fetched': len(came), 'late': len(late), 'big': self.big})
         return len(came)
 
     def untar(self, names, want, came, room):
         """One tar over ssh. Adds the wanted files it brought to `came`; returns
         the bytes still allowed and what stopped it, if anything did."""
-        errors = tempfile.TemporaryFile()
         # A POSIX remote's shell takes single quotes; Windows' escaping of a
         # double quote (\") reaches zsh as an unmatched one. cmd.exe wants double.
         where = shlex.quote(self.out_dir) if self.out_dir.startswith('/') else '"%s"' % self.out_dir
         proc = subprocess.Popen(SSH + [self.alias, 'tar', '-cf', '-', '-C', where] + names,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        words = last_words(proc.stderr)
         timer = threading.Timer(max(5.0, self.left()), proc.kill)
         timer.start()
         stopped = ''
         try:
-            with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+            raw = Capped(proc.stdout, room)
+            with tarfile.open(fileobj=raw, mode='r|') as tar:
                 for member in tar:
+                    raw.expect(member.size)
                     name = member.name.replace('\\', '/')
                     while name.startswith('./'):
                         name = name[2:]
@@ -3372,6 +3412,8 @@ class Remote:
                     index = name == 'export.json'
                     if member.size > (MAX_PULL_INDEX if index else MAX_PULL_REPLAY):
                         say('remote %s: %s is too big to pull' % (self.alias, name))
+                        if not index:
+                            self.big[name[7:-5]] = self.manifest.get(name[7:-5])
                         continue
                     if member.size > room:
                         stopped = 'it sent more than %d MB' % (MAX_PULL >> 20)
@@ -3384,7 +3426,7 @@ class Remote:
                     came.add(name)
             if not stopped:
                 proc.wait()
-        except (tarfile.TarError, EOFError, OSError) as err:
+        except (tarfile.TarError, EOFError, OSError, ValueError) as err:
             stopped = str(err) or 'the connection ended'
         finally:
             timer.cancel()
@@ -3394,14 +3436,57 @@ class Remote:
                 pass
             proc.wait()
             proc.stdout.close()
-        errors.seek(0)
-        err = errors.read()[-4000:].decode('utf-8', 'replace').strip()
-        errors.close()
+        err = words().decode('utf-8', 'replace').strip()
         if proc.returncode and not stopped and not came:
             stopped = err.splitlines()[-1] if err else 'tar exit %s' % proc.returncode
         elif stopped and err and not came:
             stopped = err.splitlines()[-1]
         return room, stopped
+
+
+class Capped:
+    """A remote's bytes, counted. `allow` more may come before the reader says
+    again how much it expects: a header is read into memory whole, however long
+    it claims to be."""
+
+    SLACK = 1 << 20
+
+    def __init__(self, stream, most):
+        self.stream, self.most, self.taken = stream, most, 0
+        self.expect(0)
+
+    def expect(self, size):
+        self.allowed = min(self.most, self.taken + max(0, size)) + self.SLACK
+
+    def read(self, size=-1):
+        data = self.stream.read(size)
+        self.taken += len(data)
+        if self.taken > self.allowed:
+            raise OSError('it sent more than it said, or than one pull takes')
+        return data
+
+
+def last_words(stream):
+    """Read a stream to its end in the background, keeping its last 4 KB."""
+    kept = [b'']
+
+    def read():
+        try:
+            for part in iter(lambda: stream.read1(65536), b''):
+                kept[0] = (kept[0] + part)[-4000:]
+        except (OSError, ValueError):
+            pass
+
+    thread = threading.Thread(target=read)
+    thread.daemon = True
+    thread.start()
+
+    def words():
+        thread.join(2)
+        if not thread.is_alive():
+            stream.close()
+        return kept[0]
+    return words
 
 
 NEST_MAX = 16
@@ -3499,15 +3584,18 @@ def merge_remote(remote, out, local_ids, names=None):
     data = read_dict(os.path.join(remote.dir, 'sessions.json'))
     raw = data.get('sessions') if isinstance(data.get('sessions'), list) else []
     remote.has = remote.tools_of(data)
+    remote.big = state.get('big') if isinstance(state.get('big'), dict) else {}
     remote.ids = {str(x).lower() for x in [r.get('id') for r in raw if isinstance(r, dict)]
                   + list(remote.manifest or ()) + remote.held}
-    kept = []
+    kept, taken = [], {str(x).lower() for x in local_ids}
     for row in map(checked_row, raw):
         if row is None:
             remote.partial = True   # a chat it has, that cannot be listed
             continue
-        if row['id'] in local_ids:
+        # Whatever its case: most Mac and Windows disks hold one file for both.
+        if row['id'].lower() in taken:
             continue
+        taken.add(row['id'].lower())
         src = os.path.join(remote.dir, 'replay', row['id'] + '.json')
         dest = os.path.join(out, 'replay', row['id'] + '.json')
         try:
@@ -3530,7 +3618,7 @@ def merge_remote(remote, out, local_ids, names=None):
                 say('replay %s not written: %s' % (row['id'], err))
                 if not os.path.exists(dest):
                     continue
-        row.setdefault('host', state.get('host') or remote.alias)
+        row['host'] = state.get('host') or remote.alias   # it speaks for itself alone
         row.setdefault('tool', 'claude')
         row.setdefault('account', 'default')
         name_remote_account(row, names)
@@ -3600,6 +3688,14 @@ def main(argv):
     account_names = config.get('accounts') if isinstance(config.get('accounts'), dict) else {}
     cache_path = os.path.join(out, 'cache.json')
     cache = read_dict(cache_path)
+    # Where chats came from is kept in the index too: without it, a lost cache
+    # would make a folder that is not read this time pass for a deleted one.
+    past = cache
+    if not isinstance(cache.get('sessions'), dict):
+        past = read_dict(os.path.join(out, 'sessions.json')).get('sources')
+    forgot = not isinstance(past, dict) and any(own_files(os.path.join(out, 'replay')))
+    past = past if isinstance(past, dict) else {}
+    cache.update({part: past.get(part) for part in ('had', 'away', 'homes')})
     for part in ('sessions', 'codexMeta', 'desktop', 'cwds', 'away'):
         if not isinstance(cache.get(part), dict):
             cache[part] = {}
@@ -3629,22 +3725,25 @@ def main(argv):
     # as empty today (cut short, written in a new way) keeps its old replay.
     present = set()
     codex_meta = {}
-    next_save = time.time() + SAVE_EVERY
+    next_save, noted = time.time() + SAVE_EVERY, set()
 
     def save_progress():
         """Remember what was read so far, so that a run that is stopped is not
         lost. It says nothing of what is gone: only a run that ends does."""
-        nonlocal next_save
+        nonlocal next_save, noted
         now = time.time()
-        if only or now < next_save:
+        # At once for a place not saved yet: its replays must not be found
+        # later with no word of where they came from.
+        if only or now < next_save and there <= noted:
             return
         try:
             write_json(cache_path, {'v': VERSION, 'sessions': {**seen, **fresh},
                                     'codexMeta': {**cache['codexMeta'], **codex_meta},
                                     'desktop': desktop_used, 'cwds': cache.get('cwds') or {},
-                                    'away': away, 'had': sorted(had), 'homes': homes})
+                                    'away': away, 'had': sorted(had | there), 'homes': homes})
         except (OSError, ValueError) as err:
             say('progress not saved: %s' % err)
+        noted = set(there)
         next_save = time.time() + max(SAVE_EVERY, SAVE_SHARE * (time.time() - now))
 
     def store(key, sig, result):
@@ -3689,23 +3788,34 @@ def main(argv):
         done += 1
         save_progress()
 
-    def keep_last(tag):
-        """A source that failed whole keeps the chats it had."""
-        fresh.update({k: {'sig': None, 'summary': v['summary']} for k, v in seen.items()
-                      if k.startswith(tag) and v.get('summary')})
+    short, unseen = [], set()
+
+    def read_all(tag, read):
+        """What `read` finds. When something there could not be read, the chats
+        it had stay in the list as they were last read: see `keep_last`."""
+        before = len(UNREAD)
+        found = list(read())
+        if len(UNREAD) > before:
+            short.append(tag)
+        return found
+
+    def keep_last():
+        for key, old in seen.items():
+            if key not in fresh and old.get('summary') and key.startswith(tuple(short)) and os.path.exists(
+                    os.path.join(out, 'replay', old['summary']['id'] + '.json')):
+                fresh[key] = {'sig': None, 'summary': old['summary']}
+                unseen.add(old['summary']['id'].lower())
 
     def reuse(key, sig, rid):
         old = seen.get(key)
         return bool(old and old.get('sig') == sig and (old.get('summary') is None or os.path.exists(
             os.path.join(out, 'replay', rid + '.json'))))
 
-    for projects_dir, account in claude_homes(home, projects, homes):
+    for projects_dir, account in read_all('claude:', lambda: claude_homes(home, projects, homes)):
         tag = 'claude:' + os.path.normcase(os.path.realpath(projects_dir)) + '|'
-        for folder in names_in(projects_dir):
+        for folder in read_all(tag, lambda: names_in(projects_dir)):
             project_dir = os.path.join(projects_dir, folder)
-            if not is_folder(project_dir):
-                continue
-            for name in names_in(project_dir):
+            for name in read_all(tag + folder + '/', lambda: names_in(project_dir) if is_folder(project_dir) else ()):
                 if not name.endswith('.jsonl'):
                     continue
                 sid = name[:-6]
@@ -3727,7 +3837,8 @@ def main(argv):
                 take(key, sig, lambda: index_session(project_dir, folder, sid, account))
 
     codex_chats = 0
-    for root, account, dirs, real in codex_homes(home):
+    for root, account, dirs, real in read_all('codex:', lambda: codex_homes(home)):
+        before = len(UNREAD)
         cx = {'home': root, 'account': account, 'files': rollout_files(dirs),
               'metaCache': (cache.get('codexMeta') or {}).get(real) or {}}
         try:
@@ -3735,13 +3846,15 @@ def main(argv):
         except Exception as err:
             failed += 1
             say('skip codex home %s: %s' % (root, err))
-            keep_last('codex:' + real + '|')
+            short.append('codex:' + real + '|')
             continue
         if db_error:
             if db_error != 'missing':
                 UNREAD.append(root)   # chats known only there were not seen
             notes.append('%s: thread index unread (%s); used rollout headers' % (os.path.basename(root), db_error))
         tag = 'codex:' + real + '|'
+        if len(UNREAD) > before:
+            short.append(tag)
         if cx['items']:
             # Codex may drop a chat from its list and keep what was said in it.
             present.update(str(tid).lower() for tid in cx['items'])
@@ -3769,12 +3882,13 @@ def main(argv):
 
     other_chats = 0
     for source in (antigravity_chats, cursor_chats):
+        tag = 'antigravity:' if source is antigravity_chats else 'cursor:'
         try:
-            found = list(source(home))
+            found = read_all(tag, lambda: source(home))
         except Exception as err:
             failed += 1
             say('skip %s: %s' % (source.__name__, err))
-            keep_last('antigravity:' if source is antigravity_chats else 'cursor:')
+            short.append(tag)
             continue
         for key, sig, rid, compute in found:
             other_chats += 1
@@ -3789,6 +3903,8 @@ def main(argv):
                 skipped += 1
                 continue
             take(key, sig, compute)
+
+    keep_last()
 
     # Links between chats are read from the desktop's records on every run:
     # a chat's transcript may be unchanged while the chats around it are new.
@@ -3851,7 +3967,7 @@ def main(argv):
 
     remote_notes = []
     if pulls:
-        local_ids = set(by_id)
+        local_ids = set(by_id) | present
         # Not pulled this run: each remote keeps the status its last pull left.
         before = {}
         if only:
@@ -3939,12 +4055,17 @@ def main(argv):
         why.append('only one projects folder was read')
     if not config_ok:
         why.append('config.json is not usable')
+    if forgot:
+        why.append('the record of earlier runs is gone')
     missed = []
     if UNREAD:
         missed.append('could not read %s' % ', '.join(sorted(set(UNREAD))[:3]))
     if failed:
         missed.append('%d chats or folders failed' % failed)
     why += missed
+    for pull in pulls:
+        if pull.big:
+            missed.append('%d chats on %s are too big to pull' % (len(pull.big), pull.alias))
     if REFUSED:
         missed.append('%d chats left out for an unsafe id' % len(REFUSED))
     if unwritten:
@@ -3956,7 +4077,7 @@ def main(argv):
             why.append('%s was not pulled in full' % pull.alias)
         elif not pull.complete:
             why.append('%s could not read all of its own chats' % pull.alias)
-    keep = {row['id'].lower() for row in rows} | present
+    keep = {row['id'].lower() for row in rows} - unseen | present
     for pull in pulls:
         keep |= pull.ids
     if local_only:
@@ -3987,6 +4108,7 @@ def main(argv):
         'generatedAt': now if not older else last.get('generatedAt') or 0,
         'sessions': rows,
         'hosts': hosts,
+        'sources': {'had': sorted(had | there), 'away': since, 'homes': homes},
     }
     if only and (last.get('v') != VERSION or last.get('partial')):
         # No full run of this version is behind it: the pane queues one.
