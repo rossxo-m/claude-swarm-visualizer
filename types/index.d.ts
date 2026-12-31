@@ -24,8 +24,10 @@ export type SwarmAgent = {
 }
 
 export type Activity = {
-  /** The tool running now, if any. */
+  /** The tool running now, the latest begun of several, if any. */
   current?: string
+  /** Every tool running now, in the order they began. */
+  open?: string[]
   /** Tool calls made so far. */
   calls: number
   /** Last tool finished. */

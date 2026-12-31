@@ -4,6 +4,7 @@
   "author": { "name": "rossxo-m" },
   "description": "Watch agents and tool calls in a live Claude Code pane. Replay indexed sessions and explore activity across projects.",
   "types": "./types/index.d.ts",
+  "engines": { "claude-code": ">=2.1.332" },
   "userConfig": {
     "open": {
       "type": "string",

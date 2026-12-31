@@ -10,7 +10,9 @@ Reads, on this machine:
                           same place are read once. A folder CLAUDE_CONFIG_DIR
                           names is read too, and remembered for later runs.
   claude-code-sessions    the Claude desktop app's record of each chat (its
-                          title, and the chat that started or forked it):
+                          title, and the chat that started or forked it), and
+                          claude_desktop_config.json beside it, for the
+                          sidebar's sections and pins:
                           ~/Library/Application Support/Claude*/ on macOS,
                           %APPDATA%/Claude*/ on Windows.
   ~/.codex*/sessions, archived_sessions
@@ -23,7 +25,8 @@ Reads, on this machine:
                           locked the rollout headers are used instead.
   ~/.gemini/antigravity, ~/.gemini/antigravity-cli
                           Antigravity summaries and conversation databases
-  ~/.cursor/projects      Cursor agent transcripts and subagent files
+  ~/.cursor/projects      Cursor agent transcripts and subagent files, and
+                          ~/.cursor/cli-config.json for the model's name
 
 and, with --remote <ssh-host> (repeatable) or "remotes" in the output
 folder's config.json, runs this same script on each of those machines over
@@ -53,7 +56,9 @@ agents' tasks, call descriptions, search text, file and folder names, the name
 of the program a Codex, Cursor or Antigravity command ran, and URLs. A URL
 loses its user info, query and fragment, and a command its leading KEY=value
 words; a secret typed anywhere else in that text is kept as it stands. File
-contents, tool results and whole commands are not kept.
+contents, tool results and whole commands are not kept. The cache also holds the
+paths of what was read, the desktop app's chat ids, titles and starters, and in
+those paths its account and organization ids.
 
 On macOS and Linux every folder it makes is 0700 and every file 0600, and each
 run closes any an older version left open. On Windows they take the rules of
@@ -68,8 +73,9 @@ for a day after every chat of a tool or account goes at once. With --local-only
 the copies from remotes are left alone. Only files this script wrote, inside
 the output folder and not through a link, are ever removed.
 
-Standard library only, and runs on macOS, Linux and Windows. Sources are only
-read. Nothing is sent anywhere except the ssh runs named above.
+Standard library only, and runs on macOS, Linux and Windows. No source is
+changed; SQLite may leave its own -shm and -wal files beside a database it
+opens to read. Nothing is sent anywhere except the ssh runs named above.
 """
 import calendar
 import datetime
@@ -1405,8 +1411,10 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                 except Exception:
                     pass
             return
-        if is_user and len(raw) > 60000 and not tells_end(raw, default_agent):
-            # A big tool result: only its time matters.
+        if (is_user and len(raw) > 60000 and not tells_end(raw, default_agent)
+                and (b'"tool_use_id"' in raw or len(raw) > BIG_PROMPT)):
+            # A big tool result: only its time matters. A person's own message is
+            # as big once it holds a picture, and is read.
             m = TS_RE.search(raw[-4000:]) or TS_RE.search(raw[:4000])
             aid = default_agent
             am = re.search(rb'"agentId":"([A-Za-z0-9_\-]+)"', raw[:600])
@@ -1878,6 +1886,7 @@ QUIET_ITEMS = (b'AgentMessage', b'Reasoning', b'ContextCompaction', b'SubAgentAc
 CALL_TYPES = (b'"type":"function_call"', b'"type":"custom_tool_call"', b'"type":"local_shell_call"',
               b'"type":"web_search_call"', b'"type":"tool_search_call"')
 BIG_LINE = 2000000
+BIG_PROMPT = 32 << 20
 
 
 def codex_homes(home):

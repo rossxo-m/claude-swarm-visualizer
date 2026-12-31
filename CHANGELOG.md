@@ -52,6 +52,18 @@ What the pane says about how agents ended.
   holds its final framing.
 - With the ControlCenter option on, a session reports itself when a person
   prompts, presses a tab or opens a replay in it, not when its pane is redrawn.
+- The repository is its own plugin marketplace: the README has the commands to
+  install, update and remove it, what it needs, and all it reads.
+- Claude Code 2.1.332 or later is required. From 2.1.323 on it checks this when
+  it installs, updates or loads the plugin; an older one, or a local folder, may
+  still draw a blank pane.
+- After `/clear`, the old chat's agents no longer appear in the new one. An agent
+  with several calls running shows the one still going, not Thinking.
+- A prompt with a pasted picture is on the timeline and titles its chat.
+- The indexer runs with `python` or `py -3` where there is no `python3`, and a
+  run that dies without a word says so. A reload during one no longer leaves
+  "Updating the index…" standing.
+- Replay and Open buttons are named for their chat.
 - Index VERSION 17: every machine reindexes once, as after 0.5.1. Going from
   0.5.0 straight to this version costs one reindex, not two.
 

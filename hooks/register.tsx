@@ -17,6 +17,8 @@ import { TOP_FOLDERS, activityStage } from './activity-stage'
 import {
   accountOf,
   buildHistory,
+  callBegan,
+  callEnded,
   eventsUpTo,
   familySize,
   hasManyAccounts,
@@ -357,9 +359,15 @@ function noteOutcome(id: string, status: string, at: number): void {
   if (outcomes.size > OUTCOMES_KEEP) outcomes.delete(outcomes.keys().next().value as string)
 }
 
+/** Agents of a chat that ended here (`/clear`), each with that chat's id: the engine lists them a while longer. */
+const others = new Map<string, string>()
+
 async function refresh($: EngineInterface, now: number) {
-  const list = await $.agent.list()
-  const before = new Map((await read($, agents)).map(a => [a.id, a]))
+  // Back in that chat, they are its own again.
+  const here = others.size > 0 ? await $.session.id() : ''
+  const isHere = (a: { id: string }) => (others.get(a.id) ?? here) === here
+  const list = (await $.agent.list()).filter(isHere)
+  const before = new Map((await read($, agents)).filter(isHere).map(a => [a.id, a]))
   const listed = list.map(info => {
     const a = toSwarm(info)
     if (!isLive(a.status) && a.status !== 'idle') {
@@ -373,7 +381,7 @@ async function refresh($: EngineInterface, now: number) {
   })
   // A workflow's agents, which the list leaves out.
   const ids = new Set(listed.map(a => a.id))
-  const wf = (await read($, workflowAgents)).filter(a => !ids.has(a.id))
+  const wf = (await read($, workflowAgents)).filter(a => isHere(a) && !ids.has(a.id))
   for (const a of wf) ids.add(a.id)
   // The engine drops a finished subagent's task seconds after it ends: one
   // seen before and gone from the list now is over, and stays on the pane, as
@@ -575,7 +583,7 @@ async function setMode($: EngineInterface, mode: ViewMode) {
 async function openReplay($: EngineInterface, id: string, from: View['from'], isFamily = false) {
   const prepared = await loadReplay($, id, isFamily)
   if (!prepared) {
-    $.ui.toast('No replay for that chat yet. Refresh the index and try again.')
+    $.ui.toast('No replay for that chat yet. If it is new, wait for its first reply, then try again.')
     return
   }
   const now = await $.clock.now()
@@ -1252,7 +1260,9 @@ function sessionRow(kit: Kit, r: SessionRow, onOpen: () => void, kin?: Kin, look
             {plural(r.agents, 'agent')}
           </Text>
         )}
-        <Button key={`replay-${r.id}`} label="Replay" variant="secondary" onPress={onOpen} />
+        <Button key={`replay-${r.id}`} label={`Replay ${r.title}`} variant="secondary" onPress={onOpen}>
+          Replay
+        </Button>
       </Box>
     </Box>
   )
@@ -1574,7 +1584,9 @@ function replayView(
           hotkey="p"
           onPress={on.onToggle}
         />
-        <Button key="replay-restart" label="↺" variant="secondary" onPress={on.onRestart} />
+        <Button key="replay-restart" label="Start again" variant="secondary" onPress={on.onRestart}>
+          ↺
+        </Button>
         <Button key="replay-speed" label={`${pb.speed}×`} variant="secondary" onPress={on.onSpeed} />
         <Button key="replay-back-10" label="−10%" variant="secondary" hotkey="j" onPress={() => on.onStep(-0.1)} />
         <Button key="replay-fwd-10" label="+10%" variant="secondary" hotkey="l" onPress={() => on.onStep(0.1)} />
@@ -1652,7 +1664,9 @@ function replayView(
                     {[how, r.section ?? '', r.agents > 0 ? plural(r.agents, 'agent') : ''].filter(Boolean).join(' · ')}
                   </Text>
                 </Box>
-                <Button key={`open-${r.id}`} label="Open" variant="secondary" onPress={() => on.onOpen(r.id)} />
+                <Button key={`open-${r.id}`} label={`Open ${r.title}`} variant="secondary" onPress={() => on.onOpen(r.id)}>
+                  Open
+                </Button>
               </Box>
             )
           })}
@@ -1857,7 +1871,9 @@ function historyView(
           hotkey="p"
           onPress={on.onToggle}
         />
-        <Button key="history-restart" label="↺" variant="secondary" onPress={on.onRestart} />
+        <Button key="history-restart" label="Start again" variant="secondary" onPress={on.onRestart}>
+          ↺
+        </Button>
         <Button key="history-speed" label={`${hp.speed}×`} variant="secondary" onPress={on.onSpeed} />
         <Button key="history-back-7" label="−1w" variant="secondary" onPress={() => on.onStep(-7)} />
         <Button key="history-back-1" label="−1d" variant="secondary" hotkey="j" onPress={() => on.onStep(-1)} />
@@ -1866,7 +1882,7 @@ function historyView(
       </Box>
       {isActivity ? (
         <Text dimColor size="footnote">
-          {`Bands: chats a week in the ${TOP_FOLDERS} busiest folders, every other folder in grey. Squares: chats a day, darker is busier; the outlined one is the day below.`}
+          {`Bands: chats a week in the ${TOP_FOLDERS} busiest folders, every other folder in grey. Squares: chats a day, stronger is busier; the outlined one is the day below.`}
         </Text>
       ) : (
       <Text dimColor size="footnote">
@@ -1944,11 +1960,32 @@ export const register: Register = (on, options) => {
     const hp = await read($, history)
     isReplayPlaying = pb.isPlaying
     isHistoryPlaying = hp.isPlaying
+    // An index run that a reload cut off reports to nobody: let it be asked for again.
+    if (!isIndexing) {
+      await update($, indexStatus, s =>
+        s.state === 'running' || (s.state === 'queued' && !queued) ? { ...s, state: s.generatedAt === undefined ? ('unknown' as const) : ('ready' as const) } : s,
+      )
+    }
     await refresh($, await $.clock.now())
     $.clock.every(TICK_MS, () => {
       void tick($)
     })
     if (openWhen === 'always') void autoOpen($)
+    return next(e)
+  })
+
+  // `/clear` starts another chat in the same process: the agents listed now are
+  // the old one's.
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      try {
+        // Those on the pane too: the engine may have dropped some already.
+        const all = [...(await $.agent.list()), ...(await read($, agents)), ...(await read($, workflowAgents))]
+        for (const a of all) if (!others.has(a.id)) others.set(a.id, e.sessionId)
+      } catch {
+        // They show a while longer.
+      }
+    }
     return next(e)
   })
 
@@ -2056,10 +2093,7 @@ export const register: Register = (on, options) => {
     let spot: ReturnType<typeof spotOf>
     if (counts) {
       try {
-        await update($, activity, all => {
-          const one = all[who] ?? { calls: 0 }
-          return { ...all, [who]: { ...one, current: shows ? tool : one.current, calls: one.calls + 1 } }
-        })
+        await update($, activity, all => ({ ...all, [who]: callBegan(all[who], tool, shows) }))
         // The call as an action of its own: where it goes, and its streak.
         spot = shows
           ? spotOf(tool, whereOf(tool, e as Record<string, unknown>, sessionCwd), rootName(sessionCwd))
@@ -2090,15 +2124,7 @@ export const register: Register = (on, options) => {
       if (counts) {
         try {
           const now = await $.clock.now()
-          await update($, activity, all => {
-            const one = all[who] ?? { calls: 1 }
-            return {
-              ...all,
-              [who]: shows
-                ? { ...one, current: one.current === tool ? undefined : one.current, last: tool, lastAt: now }
-                : { ...one, lastAt: now },
-            }
-          })
+          await update($, activity, all => ({ ...all, [who]: callEnded(all[who], tool, shows, now) }))
           if (shows) {
             const call: FeedItem = spot ? { at: now, agent: who, tool, place: spot.name, kind: spot.kind } : { at: now, agent: who, tool }
             await update($, feed, list => [...list, call].slice(-60))
