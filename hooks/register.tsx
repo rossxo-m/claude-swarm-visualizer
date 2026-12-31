@@ -365,8 +365,9 @@ const others = new Map<string, string>()
 async function refresh($: EngineInterface, now: number) {
   // Back in that chat, they are its own again.
   const here = others.size > 0 ? await $.session.id() : ''
-  const list = (await $.agent.list()).filter(a => (others.get(a.id) ?? here) === here)
-  const before = new Map((await read($, agents)).map(a => [a.id, a]))
+  const isHere = (a: { id: string }) => (others.get(a.id) ?? here) === here
+  const list = (await $.agent.list()).filter(isHere)
+  const before = new Map((await read($, agents)).filter(isHere).map(a => [a.id, a]))
   const listed = list.map(info => {
     const a = toSwarm(info)
     if (!isLive(a.status) && a.status !== 'idle') {
@@ -380,7 +381,7 @@ async function refresh($: EngineInterface, now: number) {
   })
   // A workflow's agents, which the list leaves out.
   const ids = new Set(listed.map(a => a.id))
-  const wf = (await read($, workflowAgents)).filter(a => !ids.has(a.id))
+  const wf = (await read($, workflowAgents)).filter(a => isHere(a) && !ids.has(a.id))
   for (const a of wf) ids.add(a.id)
   // The engine drops a finished subagent's task seconds after it ends: one
   // seen before and gone from the list now is over, and stays on the pane, as
@@ -1978,7 +1979,9 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       try {
-        for (const a of await $.agent.list()) if (!others.has(a.id)) others.set(a.id, e.sessionId)
+        // Those on the pane too: the engine may have dropped some already.
+        const all = [...(await $.agent.list()), ...(await read($, agents)), ...(await read($, workflowAgents))]
+        for (const a of all) if (!others.has(a.id)) others.set(a.id, e.sessionId)
       } catch {
         // They show a while longer.
       }

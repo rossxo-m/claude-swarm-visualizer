@@ -62,6 +62,32 @@ test("after /clear the old chat's agents stay out of the new one", async ($, on)
   await ui.unmount()
 })
 
+test("agents the pane already showed do not follow into the next chat", async ($, on) => {
+  let here = 'chat-a'
+  const listed = [agent('a-1', 'running'), agent('a-2', 'completed')]
+  engine(on as Stub, listed, () => here)
+  ;(on as Stub)('agent.spawn', () => ({ model: 'm', agentId: 'a-3' }))
+  const start = () => $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await start()
+  await $.agent.spawn({
+    prompt: 'x', description: 'Task of a-3', subagentType: 'general-purpose', tool_use_id: 't3', fork: false,
+    workflow: { runId: 'wf_1', agentIndex: 1 },
+  } as never)
+  let ui = await $.ui.mount(PANE as never)
+  for (const id of ['a-1', 'a-2', 'a-3']) expect(await appears(ui, { type: 'Text', text: `Task of ${id}` })).toBe(true)
+  await ui.unmount()
+  // One has gone from the engine's list by then, one goes later, and the workflow's never was on it.
+  listed.splice(1, 1)
+  await $.session.end({ reason: 'clear', sessionId: here, resume: {} } as never)
+  here = 'chat-b'
+  await start()
+  listed.splice(0, 1)
+  await start()
+  ui = await $.ui.mount(PANE as never)
+  expect(await appears(ui, { type: 'Text', text: /^No agents in this chat/ })).toBe(true)
+  await ui.unmount()
+})
+
 test('back in an earlier chat, its own agents show again', async ($, on) => {
   let here = 'chat-a'
   engine(on as Stub, [agent('a-1', 'running')], () => here)

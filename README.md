@@ -6,7 +6,7 @@ This is an unofficial project. It is not made or endorsed by Anthropic, OpenAI, 
 
 ## What you need
 
-- Claude Code 2.1.332 or later. From 2.1.323 on, Claude Code checks this when it installs the plugin. An older one, or one that loads the plugin from a local folder, may show a blank pane instead.
+- Claude Code 2.1.332 or later. From 2.1.323 on, Claude Code checks this when it installs, updates or loads the plugin. An older one, or one that loads the plugin from a local folder, may show a blank pane instead.
 - The Claude desktop app for History and replays, which are pictures. In a terminal the pane shows the live agents and the chat list as text.
 - Python 3 for Chats, History, and replays (`python3`, `python`, or `py -3` on your path). Install `zstd` as well to read compressed Codex rollouts.
 

@@ -55,8 +55,8 @@ What the pane says about how agents ended.
 - The repository is its own plugin marketplace: the README has the commands to
   install, update and remove it, what it needs, and all it reads.
 - Claude Code 2.1.332 or later is required. From 2.1.323 on it checks this when
-  it installs the plugin; an older one, or a local folder, may still draw a
-  blank pane.
+  it installs, updates or loads the plugin; an older one, or a local folder, may
+  still draw a blank pane.
 - After `/clear`, the old chat's agents no longer appear in the new one. An agent
   with several calls running shows the one still going, not Thinking.
 - A prompt with a pasted picture is on the timeline and titles its chat.
