@@ -1,8 +1,54 @@
 // How the pane words things: one place, so the live view, a chat's replay and
 // the history view all say a duration, a model or a tool the same way.
 
-export const clip = (s: string, n: number): string =>
-  s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s
+// What may follow '://' as a machine's name. Anything else there means the URL
+// was not understood, and none of it is kept.
+const URL_HOST_RE = /^(?:\[[0-9A-Fa-f:.]*\]|[\p{L}\p{N}_.-]*)(?::[0-9]*)?$/u
+// To the next space, by one list of spaces for Python and JavaScript.
+const URL_REST_RE = /:\/\/[^\s\x1c-\x1f\x85\ufeff]*/g
+
+/**
+ * What follows a URL's '://', without its user info, query and fragment. A URL
+ * may sit in another's path, and a list without spaces reads as one.
+ */
+function urlRest(rest: string): string {
+  const whole = rest.replace(/\\/g, '/')
+  const end = whole.search(/[?#]/)
+  const cut = end < 0 ? whole.length : end
+  const lastAt = whole.lastIndexOf('@')
+  const path = whole.slice(0, cut)
+  let out = ''
+  let pos = 0
+  for (;;) {
+    const slash = path.indexOf('/', pos)
+    const stop = slash < 0 ? cut : slash
+    const where = path.slice(pos, stop)
+    const host = where.slice(where.lastIndexOf('@') + 1)
+    const name = host.startsWith('[') ? host : host.replace(/[.,;:!)>\]}'"`…]+$/, '')
+    // An '@' further on, after what reads as 'user:123' or with no '/' before
+    // it: a password held the '/', '?' or '#' that seemed to end the name.
+    const isSplit = lastAt >= stop && (slash < 0 || (where.includes(':') && !where.includes('@')))
+    if (!URL_HOST_RE.test(name) || isSplit) return `${out}…`
+    const inner = slash < 0 ? -1 : path.indexOf('://', slash + 1)
+    if (inner < 0) return out + host + path.slice(stop)
+    out += host + path.slice(stop, inner + 3)
+    pos = inner + 3
+  }
+}
+
+/**
+ * Text with the user info, query and fragment taken off every URL in it: the
+ * parts that carry passwords and tokens. The same rule as `strip_urls` in
+ * scripts/index_history.py.
+ */
+export const stripUrls = (s: string): string =>
+  s.includes('://') ? s.replace(URL_REST_RE, url => `://${urlRest(url.slice(3))}`) : s
+
+/** Text cut to fit, its URLs stripped: strip before any other cut. */
+export const clip = (text: string, n: number): string => {
+  const s = stripUrls(text)
+  return s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s
+}
 
 export const esc = (s: string): string =>
   s

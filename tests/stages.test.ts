@@ -1,7 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
+import { clip, stripUrls } from '../hooks/format'
 import { ROWS_MAX, liveGraphHeight, liveRows, stageOf, swarmSvg } from '../hooks/graph'
 import type { SwarmNode } from '../hooks/graph'
+import { whereOf } from '../hooks/places'
+import { ioOfPrompt, ioOfTool } from '../hooks/register'
 
 const agent = (id: string, status = 'completed', start?: number): SwarmNode => ({
   id,
@@ -175,4 +178,42 @@ test('a workflow too big to name folds its biggest live stages into dots', async
   // 150 dots do not fit one row at this width: the rest are counted.
   expect(/>\+\d+</.test(svg)).toBe(true)
   expect(svg.length < 126_000).toBe(true)
+})
+
+// The indexer's half of the same rule is tested on the same list: URLS in scripts/test_index_history.py.
+test('what the pane keeps of a URL leaves its credentials and query out', async () => {
+  for (const [text, want] of [
+    ['https://u:pw@h.io/a/b?token=x#y', 'https://h.io/a/b'],
+    ['https://tok@h.io', 'https://h.io'],
+    ['see https://h.io/a?k=1, then http://b.io:8080/c#d now', 'see https://h.io/a then http://b.io:8080/c now'],
+    ['postgres://u:p@db:5432/app', 'postgres://db:5432/app'],
+    ['https://h.io?next=https://b.io/y&token=z', 'https://h.io'],
+    ['https://h.io?next=https://u:p@b.io/y&token=z', 'https://…'],
+    ['https://a.io/r/https://u:p@b.io/y?t=z', 'https://a.io/r/https://b.io/y'],
+    ['https://u:p/w@h.io/x', 'https://…'],
+    ['https://u:1#w@h.io/x', 'https://…'],
+    ['https://a.io,https://u:p@b.io', 'https://…'],
+    ['https://h.io/@scope/x@2', 'https://h.io/@scope/x@2'],
+    ['http://localhost:3000/x', 'http://localhost:3000/x'],
+    ['https://u:12/FAKE@h.io/x', 'https://…'],
+    ['https://u:/FAKE@h.io/x', 'https://…'],
+    ['https://u:p@h.io:8080/x', 'https://h.io:8080/x'],
+    ['http://[::1]:80/x?y', 'http://[::1]:80/x'],
+    ['(https://h.io)', '(https://h.io)'],
+    ['a?b#c @d', 'a?b#c @d'],
+  ] as const) {
+    expect(stripUrls(text)).toBe(want)
+    expect(stripUrls(want)).toBe(want)
+  }
+  // A list written without spaces is one long word, however many are in it.
+  expect(stripUrls('[' + '"https://h.io/a",'.repeat(5000))).toContain('h.io')
+  expect(stripUrls('https://h.io/a,'.repeat(5000) + 'https://u:FAKE@h.io/x')).not.toContain('FAKE')
+  // Stripped before it is cut: a cut inside the user info would hide the '@'.
+  expect(clip(`https://${'k'.repeat(60)}@h.io/x`, 48)).toBe('https://h.io/x')
+  expect(ioOfPrompt('Open https://u:FAKEPW@h.io/x?token=FAKE', 'composer', false)?.label).toBe('Open https://h.io/x')
+  expect(ioOfTool('Read', { file_path: 'https://h.io/x.md?token=a/FAKE' })?.label).toBe('x.md')
+  expect(whereOf('Grep', { path: 'https://u:FAKEPW@h.io/src' }, '/w')).toBe('https:/h.io')
+  // A command gives the pane an agent's name at most, never its values.
+  expect(whereOf('Bash', { command: 'KEY=FAKE codex exec x' }, '/w')).toBe('@Codex CLI')
+  expect(whereOf('Bash', { command: 'KEY=FAKE npm test' }, '/w')).toBe('.')
 })

@@ -2,7 +2,7 @@
 // from the agent that made it to the place it worked in, a folder most often,
 // or the web, a connector, another agent's CLI. Pure: no drawing surface, no `$`.
 
-import { clip, esc } from './format'
+import { clip, esc, stripUrls } from './format'
 
 /** What a tool call did, by its tool's name: the colour of its streak. */
 export const ACTION_KINDS = [
@@ -81,7 +81,8 @@ export function spotOf(tool: string, where: string, root: string): Spot | undefi
 // ---- reading a live call ----------------------------------------------------
 //
 // The same rules as scripts/index_history.py (`cli_of`, `dir_of`, `place_of`),
-// so a live call lands in the tile its replay will show it in.
+// so a live call lands in the tile its replay will show it in. A command is
+// only ever matched for an agent's name: none of its words are kept here.
 
 const AGENT_CLIS: Record<string, string> = {
   codex: 'Codex CLI',
@@ -131,7 +132,7 @@ const TREE_TAIL_RE = /\/(?:\.claude\/)?_?worktrees\/[^/]+(\/.*)?$/
 const HOME_RE = /^(?:\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\/Users\/[^/]+)(\/.*)?$/
 
 function norm(path: string): string {
-  let out = path.replace(/\\/g, '/').replace(/\/+$/, '')
+  let out = stripUrls(path).replace(/\\/g, '/').replace(/\/+$/, '')
   if (out.startsWith('file://')) out = out.slice(7)
   return out.startsWith('//?/') ? out.slice(4) : out
 }

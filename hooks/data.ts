@@ -202,7 +202,13 @@ export const MAX_ROWS = 60
 const MIN_ROWS = 21
 
 let home: string | undefined
-let index: { generatedAt: number; rows: SessionRow[]; hosts: HostNote[] } | undefined
+/**
+ * The index on disk. `isPartial`: a one-chat run wrote it with no full run of
+ * its version behind it. `kept`: how many replays of chats no longer found were
+ * not removed, and why.
+ */
+type LoadedIndex = { generatedAt: number; rows: SessionRow[]; hosts: HostNote[]; isPartial: boolean; kept?: string }
+let index: LoadedIndex | undefined
 let kin: Kin | undefined
 const replays = new Map<string, Prepared>()
 let historyModel: HistoryModel | undefined
@@ -238,17 +244,25 @@ export function dropIndex(): void {
 
 export async function loadIndex(
   $: EngineInterface,
-): Promise<{ generatedAt: number; rows: SessionRow[]; hosts: HostNote[] } | undefined> {
+): Promise<LoadedIndex | undefined> {
   if (index) return index
   try {
     const text = await readAll($, `${await dataDir($)}/sessions.json`)
     if (text === undefined) return undefined
-    const parsed = JSON.parse(text) as { generatedAt?: number; sessions?: SessionRow[]; hosts?: HostNote[] }
+    const parsed = JSON.parse(text) as {
+      generatedAt?: number
+      sessions?: SessionRow[]
+      hosts?: HostNote[]
+      partial?: boolean
+      kept?: string
+    }
     if (!Array.isArray(parsed.sessions)) return undefined
     index = {
       generatedAt: parsed.generatedAt ?? 0,
       rows: parsed.sessions,
       hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
+      isPartial: parsed.partial === true,
+      ...(typeof parsed.kept === 'string' ? { kept: parsed.kept } : {}),
     }
     kin = undefined
     historyModel = undefined

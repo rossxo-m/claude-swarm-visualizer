@@ -50,6 +50,7 @@ import {
   fmtWeekday,
   isNoiseTool,
   plural,
+  stripUrls,
 } from './format'
 import {
   ACCENT,
@@ -170,7 +171,7 @@ const DOC_EXT =
 const IO_KEEP = 120
 const PEER_RE = /<cross-session-message[^>]*?from-name="([^"]{1,80})"/
 
-const baseName = (path: string): string => path.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || path
+const baseName = (path: string): string => stripUrls(path).replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || path
 const fileKind = (path: string): FlowEntry['kind'] => (DOC_EXT.test(path) ? 'doc' : 'file')
 
 /** What a tool call moves in or out of the chat, or undefined. */
@@ -388,6 +389,9 @@ async function index($: EngineInterface) {
     generatedAt: loaded?.generatedAt,
     sessions: loaded?.rows.length ?? ran.sessions,
   }))
+  // A one-chat run leaves the rest of the list as it was: a full one follows
+  // when that is due.
+  if (job.sessionId && loaded && needsFullRun(loaded, await $.clock.now())) queued = queued ?? {}
   if (job.thenOpen && job.sessionId) {
     forgetReplay(job.sessionId)
     await openReplay($, job.sessionId, 'chats')
@@ -488,6 +492,10 @@ async function autoOpen($: EngineInterface): Promise<void> {
   }
 }
 
+/** The index is old, or holds a one-chat run with no full run of this version behind it. */
+const needsFullRun = (loaded: { generatedAt: number; isPartial: boolean }, now: number): boolean =>
+  loaded.isPartial || now - loaded.generatedAt > STALE_MS
+
 /** Makes sure an index exists and is recent; never blocks on building it. */
 async function ensureIndex($: EngineInterface) {
   const loaded = await loadIndex($)
@@ -497,7 +505,7 @@ async function ensureIndex($: EngineInterface) {
     await update($, indexStatus, s => (s.state === 'running' ? s : { ...s, state: 'queued' as const }))
     return undefined
   }
-  if (now - loaded.generatedAt > STALE_MS && !isIndexing) queued = queued ?? {}
+  if (needsFullRun(loaded, now) && !isIndexing) queued = queued ?? {}
   // A saved account the index no longer names (renamed, or gone) would show
   // an empty history: widen to every account instead.
   const saved = (await read($, view)).account
@@ -683,16 +691,20 @@ function scopeButtons(kit: Kit, sources: Sources | undefined, v: View, on: Scope
   return out
 }
 
-/** A machine the last refresh could not reach: its chats are older than the rest. */
-function hostNotes(kit: Kit, hosts: HostNote[], now: number): RenderElement | null {
+/**
+ * A machine the last refresh could not reach: its chats are older than the
+ * rest. And replays it could not be sure enough of to remove.
+ */
+function hostNotes(kit: Kit, hosts: HostNote[], kept: string | undefined, now: number): RenderElement | null {
   const { Text } = kit
-  const missed = hosts.filter(h => !h.ok)
-  if (missed.length === 0) return null
+  const notes = hosts
+    .filter(h => !h.ok)
+    .map(h => `Could not reach ${h.name}${h.at ? `; its chats are from ${fmtAgo(now - h.at)}` : ''}.`)
+  if (kept) notes.push(`${kept}.`)
+  if (notes.length === 0) return null
   return (
     <Text dimColor size="footnote">
-      {missed
-        .map(h => `Could not reach ${h.name}${h.at ? `; its chats are from ${fmtAgo(now - h.at)}` : ''}.`)
-        .join(' ')}
+      {notes.join(' ')}
     </Text>
   )
 }
@@ -1258,6 +1270,7 @@ function chatsView(
   rows: SessionRow[] | undefined,
   sources: Sources | undefined,
   hosts: HostNote[],
+  kept: string | undefined,
   v: View,
   status: IndexStatus,
   now: number,
@@ -1313,7 +1326,7 @@ function chatsView(
   return (
     <Box flexDirection="column" gap={1}>
       {indexLine(kit, status, now, on.onRefresh)}
-      {hostNotes(kit, hosts, now)}
+      {hostNotes(kit, hosts, kept, now)}
       <Input
         key="chat-search"
         placeholder="Search by title, project or section"
@@ -2233,7 +2246,7 @@ export const register: Register = (on, options) => {
         },
       }
       if (v.mode === 'chats') {
-        body = chatsView(kit, rows, sources, loaded?.hosts ?? [], v, status, now, {
+        body = chatsView(kit, rows, sources, loaded?.hosts ?? [], loaded?.kept, v, status, now, {
           ...onScope,
           onQuery: text => {
             void update($, view, x => ({ ...x, query: text, page: 0 }))

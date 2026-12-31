@@ -494,5 +494,965 @@ class EffortTest(unittest.TestCase):
         ih.sent_effort(self.request('low').encode(), None)
 
 
+def pb(field, value):
+    """One protobuf field: an int as a varint, text or bytes with their length."""
+    def varint(n):
+        out = b''
+        while True:
+            n, low = n >> 7, n & 0x7f
+            out += bytes([low | (0x80 if n else 0)])
+            if not n:
+                return out
+    if isinstance(value, int):
+        return varint(field << 3) + varint(value)
+    value = value.encode() if isinstance(value, str) else value
+    return varint(field << 3 | 2) + varint(len(value)) + value
+
+
+# Stands for ssh: runs what it is given on this machine, in another home.
+FAKE_SSH = r'''
+import os, subprocess, sys
+base = os.path.dirname(os.path.abspath(__file__))
+mode = open(os.path.join(base, 'mode')).read()
+env = dict(os.environ, HOME=os.path.join(base, 'far'), USERPROFILE=os.path.join(base, 'far'))
+env.pop('XDG_CONFIG_HOME', None)
+args = sys.argv[2:]
+if mode == 'dead':
+    sys.stderr.write('no route to host\n')
+    sys.exit(255)
+if args[0].startswith('python'):
+    sys.exit(subprocess.call([sys.executable] + args[1:], env=env))
+if mode == 'short':   # one replay does not come
+    args = [a for a in args if not a.startswith('replay')]
+sys.exit(subprocess.call(' '.join(args), shell=True, env=env))
+'''
+
+E = '55555555-5555-4555-8555-555555555555'
+URL = 'https://u:FAKEPW@h.io/docs?token=FAKETOK#FAKEFRAG'
+
+
+class HomeCase(unittest.TestCase):
+    """A made-up home folder with chats of every tool in it, indexed whole."""
+
+    def setUp(self):
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, 'home')
+        os.mkdir(self.home)
+        self.out = os.path.join(self.home, '.claude', 'swarm-visualizer')
+        env = {k: v for k, v in os.environ.items() if k not in ('APPDATA', 'XDG_CONFIG_HOME')}
+        env.update(HOME=self.home, USERPROFILE=self.home)
+        for patch in (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ih, 'say'),
+                      mock.patch.dict(ih.LOCAL, clear=True), mock.patch.dict(ih.DESKTOP, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def write(self, path, *records):
+        path = os.path.join(self.home, *path.split('/'))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as fh:
+            fh.writelines(json.dumps(r, separators=(',', ':')) + '\n' for r in records)
+        return path
+
+    def claude(self, sid, prompt='Fix the map', name='WebFetch', inp=None, home='.claude'):
+        return self.write('%s/projects/p/%s.jsonl' % (home, sid), {
+            'type': 'user', 'timestamp': '2026-12-01T10:00:00.000Z', 'cwd': '/w/app',
+            'message': {'role': 'user', 'content': prompt}}, {
+            'type': 'assistant', 'timestamp': '2026-12-01T10:00:05.000Z', 'message': {
+                'role': 'assistant', 'model': 'm', 'id': 'm1', 'content': [
+                    {'type': 'tool_use', 'id': 't1', 'name': name, 'input': inp or {'url': URL}}]}})
+
+    def codex(self, tid, *items):
+        return self.write('.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-%s.jsonl' % tid, {
+            'timestamp': '2026-12-01T10:00:00.000Z', 'type': 'session_meta', 'payload': {'id': tid, 'cwd': '/w/app'}},
+            *[{'timestamp': '2026-12-01T10:00:0%d.000Z' % (i + 1), 'type': 'event_msg',
+               'payload': {'type': 'item_completed', 'item': item}} for i, item in enumerate(items)])
+
+    def cursor(self, cid, *calls):
+        return self.write('.cursor/projects/p/agent-transcripts/%s/%s.jsonl' % (cid, cid), {
+            'role': 'user', 'message': {'content': [{'type': 'text', 'text': '<user_query>Fix it</user_query>'}]}}, {
+            'role': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': n, 'input': i} for n, i in calls]}})
+
+    def antigravity(self, cid, *calls, db_name=None):
+        folder = os.path.join(self.home, '.gemini', 'antigravity')
+        os.makedirs(os.path.join(folder, 'conversations'), exist_ok=True)
+        path = os.path.join(folder, 'conversation_summaries.db')
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id, title, last_modified_time)')
+        db.execute('INSERT INTO conversation_summaries VALUES (?,?,?)', (cid, 'Fix it', '2026-12-01 10:00:09'))
+        db.commit()
+        db.close()
+        db = sqlite3.connect(os.path.join(folder, 'conversations', (db_name or cid) + '.db'))
+        db.execute('CREATE TABLE steps (idx, step_type, step_payload)')
+        for i, (name, args) in enumerate(calls):
+            call = pb(2, name) + pb(3, json.dumps(args))
+            db.execute('INSERT INTO steps VALUES (?,?,?)', (
+                i, 15, pb(5, pb(1, pb(1, 1796119200 + i))) + pb(20, pb(7, call))))
+        db.commit()
+        db.close()
+        return path
+
+    def run_main(self, *args):
+        """The run's last line of output, read."""
+        import contextlib
+        import io
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            ih.main(list(args))
+        return json.loads(said.getvalue().strip().splitlines()[-1])
+
+    def age(self):
+        """As if the last run was a while ago: a run leaves alone what is newer than itself."""
+        for root, _dirs, names in os.walk(self.out):
+            for name in names:
+                path = os.path.join(root, name)
+                st = os.stat(path)
+                os.utime(path, (st.st_atime - 600, st.st_mtime - 600))
+
+    def replays(self, *parts):
+        folder = os.path.join(self.out, *parts, 'replay')
+        return sorted(n[:-5] for n in os.listdir(folder)) if os.path.isdir(folder) else None
+
+    def listed(self):
+        return sorted(r['id'] for r in ih.read_json(os.path.join(self.out, 'sessions.json'))['sessions'])
+
+    def everything(self):
+        """All the text the run left on disk."""
+        text = ''
+        for root, _dirs, names in os.walk(self.out):
+            for name in names:
+                with open(os.path.join(root, name), encoding='utf-8') as fh:
+                    text += fh.read()
+        return text
+
+    def use_remote(self, *configured):
+        """'far' becomes a machine whose home is self.far."""
+        from unittest import mock
+        base = os.path.join(self.tmp.name, 'ssh')
+        os.makedirs(os.path.join(base, 'far'))
+        with open(os.path.join(base, 'ssh.py'), 'w') as fh:
+            fh.write(FAKE_SSH)
+        self.ssh_mode('up')
+        patch = mock.patch.object(ih, 'SSH', [sys.executable, os.path.join(base, 'ssh.py')])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.configure(*(configured or ('far',)))
+        return os.path.join(base, 'far')
+
+    def ssh_mode(self, mode):
+        with open(os.path.join(self.tmp.name, 'ssh', 'mode'), 'w') as fh:
+            fh.write(mode)
+
+    def configure(self, *remotes):
+        os.makedirs(self.out, exist_ok=True)
+        with open(os.path.join(self.out, 'config.json'), 'w') as fh:
+            json.dump({'remotes': list(remotes)}, fh)
+
+    def far_chat(self, far, sid):
+        here, self.home = self.home, far
+        try:
+            return self.claude(sid)
+        finally:
+            self.home = here
+
+
+needs_modes = unittest.skipIf(os.name == 'nt', 'Windows keeps no such modes')
+needs_refusal = unittest.skipIf(os.name == 'nt' or getattr(os, 'geteuid', lambda: 1)() == 0,
+                                'nothing refuses this account')
+
+
+class PrivateFilesTest(HomeCase):
+    def modes(self, top):
+        found = {}
+        for root, dirs, names in os.walk(top):
+            for path in [root] + [os.path.join(root, n) for n in names]:
+                found[os.path.relpath(path, top)] = os.stat(path).st_mode & 0o777
+        return found
+
+    def assert_private(self, but=()):
+        for path, mode in self.modes(self.out).items():
+            if path not in but:
+                self.assertEqual(mode, 0o700 if os.path.isdir(os.path.join(self.out, path)) else 0o600, path)
+
+    @needs_modes
+    def test_all_is_private_under_the_usual_umask(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.codex(A, {'type': 'CommandExecution', 'command': 'ls'})   # no ~/.claude yet
+        self.run_main()
+        self.assertEqual(os.stat(os.path.join(self.home, '.claude')).st_mode & 0o777, 0o700)
+        self.assert_private()
+
+    @needs_modes
+    def test_pulled_copies_and_status_files_are_private(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        far = self.use_remote()
+        self.far_chat(far, B)
+        self.run_main()
+        found = self.modes(self.out)
+        for name in ('health.json', 'state.json', 'sessions.json', 'replay', os.path.join('replay', B + '.json')):
+            self.assertIn(os.path.join('remote', 'far', name), found)
+        self.assertIn(os.path.join('replay', B + '.json'), found)
+        self.assert_private(but=['config.json'])
+        # The machine it was pulled from keeps its own just as private.
+        self.out = os.path.join(far, '.claude', 'swarm-visualizer')
+        self.assert_private()
+
+    @needs_modes
+    def test_what_an_older_version_left_open_is_closed(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        far = self.use_remote()
+        self.far_chat(far, B)
+        self.claude(A)
+        self.run_main()
+        for root, _dirs, names in os.walk(self.out):
+            os.chmod(root, 0o755)
+            for name in names:
+                os.chmod(os.path.join(root, name), 0o644)
+        claude = os.path.join(self.home, '.claude')
+        os.chmod(claude, 0o755)
+        # A link out of the folder is not followed.
+        outside = self.write('elsewhere.json', {})
+        os.chmod(outside, 0o644)
+        os.symlink(outside, os.path.join(self.out, 'replay', 'link.json'))
+        self.run_main('--session', A)
+        os.remove(os.path.join(self.out, 'replay', 'link.json'))
+        self.assert_private(but=['config.json'])
+        self.assertEqual(os.stat(claude).st_mode & 0o777, 0o755)   # Claude's own, left as it was
+        self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
+
+    @needs_modes
+    def test_a_file_is_private_before_anything_is_in_it(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        path = os.path.join(self.home, 'x.json')
+        # Left open by a run that died, under the name this one will use.
+        with open('%s.%d.tmp' % (path, os.getpid()), 'w'):
+            pass
+        tmp, handle = ih.private_tmp(path)
+        with handle:
+            self.assertEqual(os.stat(tmp).st_mode & 0o777, 0o600)
+
+    def test_a_failed_write_leaves_no_temp_file(self):
+        with self.assertRaises(TypeError):
+            ih.write_json(os.path.join(self.home, 'x.json'), {'secret': object()})
+        self.assertEqual(os.listdir(self.home), [])
+
+    def test_windows_folders_are_made_without_a_mode(self):
+        from unittest import mock
+        with mock.patch.object(ih, 'IS_WINDOWS', True), mock.patch.object(ih.os, 'mkdir') as made, \
+                mock.patch.object(ih.os, 'chmod', side_effect=AssertionError('changed a mode')):
+            ih.private_dir(os.path.join(self.home, 'new'))
+            ih.tighten(self.home, self.home)
+        made.assert_called_once_with(os.path.join(self.home, 'new'))
+
+
+# The pane's half of the same rule is tested on the same list: tests/stages.test.ts.
+URLS = [
+    ('https://u:pw@h.io/a/b?token=x#y', 'https://h.io/a/b'),
+    ('https://tok@h.io', 'https://h.io'),
+    ('see https://h.io/a?k=1, then http://b.io:8080/c#d now', 'see https://h.io/a then http://b.io:8080/c now'),
+    ('postgres://u:p@db:5432/app', 'postgres://db:5432/app'),
+    ('https://h.io?next=https://b.io/y&token=z', 'https://h.io'),
+    ('https://h.io?next=https://u:p@b.io/y&token=z', 'https://\u2026'),
+    ('https://a.io/r/https://u:p@b.io/y?t=z', 'https://a.io/r/https://b.io/y'),
+    ('https://u:p/w@h.io/x', 'https://\u2026'),
+    ('https://u:1#w@h.io/x', 'https://\u2026'),
+    ('https://a.io,https://u:p@b.io', 'https://\u2026'),
+    ('https://h.io/@scope/x@2', 'https://h.io/@scope/x@2'),
+    ('http://localhost:3000/x', 'http://localhost:3000/x'),
+    ('https://u:12/FAKE@h.io/x', 'https://\u2026'),
+    ('https://u:/FAKE@h.io/x', 'https://\u2026'),
+    ('https://u:p@h.io:8080/x', 'https://h.io:8080/x'),
+    ('http://[::1]:80/x?y', 'http://[::1]:80/x'),
+    ('(https://h.io)', '(https://h.io)'),
+    ('a?b#c @d', 'a?b#c @d'),
+]
+
+
+class CredentialsTest(HomeCase):
+    def test_urls_lose_what_carries_a_credential(self):
+        for text, want in URLS:
+            self.assertEqual(ih.strip_urls(text), want, text)
+            self.assertEqual(ih.strip_urls(want), want)   # settled: a second pass changes nothing
+        for text, want in (('u:pw@h.io/x?t=1', 'h.io/x'), ('h.io/x?t=1', 'h.io/x'), ('/x?t=1', '/x'),
+                           ('data:text/html;base64,FAKE', '\u2026')):
+            self.assertEqual(ih.clean_url(text), want)
+        # A list written without spaces is one long word, however many are in it.
+        self.assertIn('h.io', ih.strip_urls('[' + '"https://h.io/a",' * 5000))
+        self.assertNotIn('FAKE', ih.strip_urls('https://h.io/a,' * 5000 + 'https://u:FAKE@h.io/x'))
+        # Stripped before it is cut: a cut inside the user info would hide the '@'.
+        self.assertEqual(ih.clip('https://' + 'k' * 60 + '@h.io/x', 48), 'https://h.io/x')
+        self.assertEqual(ih.clean_title('open https://FAKETOK@h.io/x'), 'open https://h.io/x')
+        self.assertEqual(ih.base_name('https://h.io/x.md?token=a/FAKETOK'), 'x.md')
+        self.assertEqual(ih.place_of(ih.dir_of('Grep', {'path': 'https://u:FAKEPW@h.io/src'}), '/w'), 'https:/h.io')
+
+    def test_a_program_is_named_without_the_values_before_it(self):
+        for command, want in (
+                ('npm test', 'npm'), ('/usr/bin/env python3', 'env'), ('"C:\\Program Files\\x\\git.exe" log', 'git.exe'),
+                ('KEY=FAKE npm test', 'npm'), ('A=FAKE B=FAKE ./run.sh x', 'run.sh'), ('KEY="FAKE and FAKE" npm', 'npm'),
+                ("KEY='FAKE it' npm", 'npm'), ('KEY=FAKE\\ it npm', 'npm'), ('(KEY=FAKE npm)', 'npm'),
+                ('KEY=FAKE; npm i', 'npm'), ('KEY=FAKE;npm i', 'npm'), ('KEY=FAKE&&npm i', 'npm'),
+                ('KEY=FAKE \\\n npm', 'npm'), ('PATH=${HOME}/bin:$PATH npm', 'npm'), ('K[0]=FAKE npm', 'npm'),
+                ('$env:KEY="FAKE"; npm test', 'npm'), ('env KEY=FAKE npm', 'env'), ('export KEY=FAKE', 'export'),
+                # Not told apart for certain: no name at all.
+                ('KEY=$(cat FAKE it) npm', ''), ('KEY="$(echo "a FAKE b")" npm', ''), ('KEY=`cat FAKE` npm', ''),
+                ('KEY=${X:-a FAKE b} npm', ''), ('KEY="open FAKE', ''), ('$env:KEY = "FAKE"', ''), ('KEY=(a FAKE)', ''),
+                ('"KEY=FAKE" npm', ''), ('a/b=c/FAKE npm', ''), ('KEY= FAKE', ''), ('KEY=a&FAKE', ''),
+                ('KEY=a|FAKE', ''), ('KEY=FAKE', ''), ('$env:P="C:\\"; $env:T="a FAKE b"; npm', ''),
+                ('', ''), (None, ''), ([], ''),
+                (['zsh', '-lc', 'KEY=FAKE npm test'], 'npm'), (['powershell.exe', '-NoProfile', '-Command', 'npm i'], 'npm'),
+                (['curl', '-H', 'FAKE'], 'curl'), (['login', 'https://u:FAKE@h.io/?FAKE'], 'login')):
+            self.assertEqual(ih.program_of(command), want, command)
+
+    def test_no_credential_reaches_the_index_from_any_tool(self):
+        command = 'API_KEY=FAKEKEY SECRET="FAKE KEY TWO" npm test'
+        self.claude(A, 'Read %s please' % URL)
+        self.claude(E, 'Look', 'Read', {'file_path': URL})
+        self.codex(B, {'type': 'UserMessage', 'content': [{'type': 'text', 'text': 'Open ' + URL}]},
+                   {'type': 'CommandExecution', 'command': ['/bin/zsh', '-lc', command]},
+                   {'type': 'McpToolCall', 'server': 'web', 'tool': 'get', 'arguments': {'url': URL}},
+                   {'type': 'CommandExecution', 'command': 'rg x', 'parsed_cmd': [{'type': 'search', 'query': URL}]})
+        self.cursor(C, ('Shell', {'command': command}), ('WebFetch', {'url': URL}))
+        self.antigravity(D, ('run_command', {'CommandLine': command, 'Cwd': '/w'}), ('read_url_content', {'Url': URL}))
+        self.assertEqual(self.run_main()['sessions'], 5)
+        text = self.everything()
+        self.assertNotIn('FAKE', text)
+        self.assertEqual(self.replays(), sorted([A, B, C, D, E]))
+        for sid in (B, C, D):   # still says what ran and what was read
+            details = [e[3] for e in ih.read_json(os.path.join(self.out, 'replay', sid + '.json'))['events']]
+            self.assertEqual(details[:2], ['npm', 'https://h.io/docs'])
+
+    def test_a_replay_from_an_older_version_is_rewritten(self):
+        self.claude(A)
+        self.run_main()
+        path = os.path.join(self.out, 'replay', A + '.json')
+        cache = ih.read_json(os.path.join(self.out, 'cache.json'))
+        ih.write_json(path, {'v': 15, 'id': A, 'cwd': '/w/app', 'events': [[0, 0, 'WebFetch', URL, '.']]})
+        self.assertEqual(self.run_main()['indexed'], 0)   # its chat has not changed: this version trusts it
+        ih.write_json(os.path.join(self.out, 'cache.json'), {**cache, 'v': 15})
+        self.assertEqual(self.run_main()['indexed'], 1)
+        self.assertNotIn('FAKE', self.everything())
+
+
+class DeletionTest(HomeCase):
+    """A replay goes when its chat has, and only when the run is sure of it."""
+
+    def seed(self):
+        """Two Claude chats and one of each other tool, indexed; then one of the two is deleted."""
+        gone = self.claude(A)
+        self.claude(B)
+        self.codex(C, {'type': 'CommandExecution', 'command': 'ls'})
+        self.antigravity(D, ('run_command', {'CommandLine': 'ls'}))
+        self.cursor(E, ('Shell', {'command': 'ls'}))
+        self.assertEqual(self.run_main()['removed'], 0)
+        self.age()
+        os.remove(gone)
+
+    def assert_kept(self, *args, why=None, times=2):
+        for _ in range(times):   # what one run could not read, the next must not take for gone
+            ran = self.run_main(*args)
+            self.assertEqual(ran['removed'], 0)
+            self.assertIn(A, self.replays())
+            if why:
+                self.assertIn(why, ran['notes'][0])
+        return ran
+
+    def test_a_deleted_chat_takes_its_replay_with_it(self):
+        self.seed()
+        ran = self.run_main()
+        self.assertEqual(ran['removed'], 1)
+        self.assertEqual(self.replays(), [B, C, D, E])
+        self.assertNotIn(A, self.everything())
+        self.assertEqual(self.run_main()['removed'], 0)
+
+    def test_each_tools_chats_go_the_same_way(self):
+        self.seed()
+        import shutil
+        for name in ('.codex', '.cursor', '.gemini'):
+            shutil.rmtree(os.path.join(self.home, name))
+        # A whole tool gone at once may be a disk that is away: it gets a day.
+        for args in ((), ('--session', B), ()):
+            self.assertEqual(self.run_main(*args)['removed'], 0)
+            self.assertEqual(self.replays(), [A, B, C, D, E])
+        self.assertIn('went at once', ih.read_json(os.path.join(self.out, 'sessions.json'))['kept'])
+        self.day_passes()
+        self.assertEqual(self.run_main('--local-only')['removed'], 4)
+        self.assertEqual(self.replays(), [B])
+        self.assertNotIn('kept', ih.read_json(os.path.join(self.out, 'sessions.json')))
+
+    def day_passes(self):
+        path = os.path.join(self.out, 'cache.json')
+        cache = ih.read_json(path)
+        ih.write_json(path, {**cache, 'away': {k: v - ih.AWAY_MS for k, v in cache['away'].items()}})
+
+    def test_a_tool_gone_since_before_an_update_gets_its_day_too(self):
+        import shutil
+        self.seed()
+        path = os.path.join(self.out, 'cache.json')
+        ih.write_json(path, {**ih.read_json(path), 'v': 15})
+        shutil.rmtree(os.path.join(self.home, '.codex'))
+        self.run_main('--session', B)   # leaves a cache of this version, of one chat
+        self.assert_kept(why='went at once')
+        self.assertIn(C, self.replays())
+
+    def test_a_one_chat_run_removes_nothing(self):
+        self.seed()
+        self.assert_kept('--session', B)
+
+    def test_a_run_over_one_projects_folder_removes_nothing(self):
+        self.seed()
+        self.assert_kept('--projects', os.path.join(self.home, '.claude', 'projects'), why='one projects folder')
+
+    @needs_refusal
+    def test_an_unreadable_source_removes_nothing(self):
+        self.seed()
+        self.claude(A[:-1] + '9', home='.claude-team')
+        self.run_main('--session', B)
+        self.age()
+        for path in ('.claude/projects', '.claude/projects/p', '.claude-team', '.claude-team/projects', '.codex',
+                     '.codex/sessions', '.codex/sessions/2026/12', '.cursor/projects', '.cursor/projects/p',
+                     '.cursor/projects/p/agent-transcripts', '.gemini/antigravity', '.gemini/antigravity/conversation_summaries.db'):
+            full = os.path.join(self.home, *path.split('/'))
+            os.chmod(full, 0)
+            try:
+                with self.subTest(path):
+                    self.assert_kept(why='could not read')
+                    self.assertEqual(len(self.replays()), 5 + (A[:-1] + '9' in self.replays()))
+            finally:
+                os.chmod(full, 0o700)
+            self.age()
+
+    @unittest.skipIf(os.name == 'nt', 'links need a privilege there')
+    def test_a_source_on_a_missing_disk_removes_nothing(self):
+        self.seed()
+        for name in ('.claude/projects', '.claude/projects/p', '.codex', '.codex/sessions', '.cursor', '.gemini'):
+            path = os.path.join(self.home, *name.split('/'))
+            os.rename(path, path + '-away')
+            os.symlink(os.path.join(self.home, 'not-mounted'), path)
+            with self.subTest(name):
+                self.assert_kept(why='could not read')
+                self.assertEqual(self.replays(), [A, B, C, D, E])
+            os.remove(path)
+            os.rename(path + '-away', path)
+
+    def test_a_damaged_database_removes_nothing(self):
+        self.seed()
+        for path in ('.codex/state_5.sqlite', '.codex/thread_history_1.sqlite',
+                     '.gemini/antigravity/conversation_summaries.db'):
+            path = os.path.join(self.home, *path.split('/'))
+            old = None
+            if os.path.exists(path):
+                with open(path, 'rb') as fh:
+                    old = fh.read()
+            with open(path, 'wb') as fh:
+                fh.write(b'not a database' * 99)
+            with self.subTest(path):
+                self.assert_kept(why='could not read')
+                self.assertIn(D, self.replays())
+            os.remove(path)
+            if old:
+                with open(path, 'wb') as fh:
+                    fh.write(old)
+
+    def codex_dbs(self, tid):
+        """A chat whose rollout is gone, known to Codex's databases alone."""
+        root = os.path.join(self.home, '.codex')
+        db = sqlite3.connect(os.path.join(root, 'state_5.sqlite'))
+        db.execute('CREATE TABLE threads (id, title, created_at_ms)')
+        db.execute('INSERT INTO threads VALUES (?,?,?)', (tid, 'x', 1788831564000))
+        db.commit()
+        db.close()
+        db = sqlite3.connect(os.path.join(root, 'thread_history_1.sqlite'))
+        db.execute('CREATE TABLE thread_items (thread_id, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json)')
+        db.execute('INSERT INTO thread_items VALUES (?,?,?,?)', (
+            tid, 1, 1788831564000, json.dumps({'type': 'commandExecution', 'command': 'ls'})))
+        db.commit()
+        db.close()
+        return root
+
+    def test_a_chat_known_to_the_databases_alone_outlives_their_troubles(self):
+        from unittest import mock
+        self.seed()
+        lone = A[:-1] + '9'
+        root = self.codex_dbs(lone)
+        self.run_main('--session', lone)
+        self.age()
+        self.assertIn(lone, self.replays())
+        state, history = (os.path.join(root, n) for n in ('state_5.sqlite', 'thread_history_1.sqlite'))
+
+        def still_there(why):
+            self.assert_kept(why=why)
+            self.assertIn(lone, self.replays())
+        for old, new in ((state, state + '-away'), (history, os.path.join(root, 'thread_history_2.sqlite'))):
+            os.rename(old, new)
+            with self.subTest(old):
+                still_there('could not read')
+            os.rename(new, old)
+        db = sqlite3.connect(history)
+        db.execute('ALTER TABLE thread_items RENAME TO items_2')
+        db.commit()
+        with self.subTest('renamed table'):
+            still_there('could not read')
+        db.execute('ALTER TABLE items_2 RENAME TO thread_items')
+        db.execute("UPDATE thread_items SET created_at_ms = created_at_ms + 1, rollout_ordinal = 2")
+        db.commit()
+        db.close()
+        # The list of its items reads, the items do not, once: the run after
+        # must read them again, not remember a chat with nothing in it.
+        real = ih.open_ro
+
+        def busy(path):
+            if path == history and sys._getframe(1).f_code.co_name == 'db_lines':
+                raise sqlite3.OperationalError('database is locked')
+            return real(path)
+        with mock.patch.object(ih, 'open_ro', busy):
+            still_there('could not read')
+        self.assertEqual(self.run_main()['removed'], 1)
+        self.assertIn(lone, self.listed())
+
+    def test_a_missing_history_database_is_given_a_day(self):
+        self.seed()
+        lone = A[:-1] + '9'
+        root = self.codex_dbs(lone)
+        self.run_main()
+        self.claude(A)
+        self.run_main()
+        self.age()
+        os.remove(self.claude(A))
+        history = os.path.join(root, 'thread_history_1.sqlite')
+        os.rename(history, history + '-away')
+        self.assert_kept(why='codex-history')
+        self.assertIn(lone, self.replays())
+        # Dropped from the list of chats, but still in the history: still there.
+        os.rename(history + '-away', history)
+        db = sqlite3.connect(os.path.join(root, 'state_5.sqlite'))
+        db.execute('DELETE FROM threads')
+        db.commit()
+        db.close()
+        self.assertEqual(self.run_main()['removed'], 1)
+        self.assertIn(lone, self.replays())
+
+    def test_the_day_counts_from_a_run_that_looked(self):
+        import shutil
+        team = A[:-1] + '9'
+        self.claude(team, home='.claude-team')
+        self.seed()
+        path = os.path.join(self.out, 'cache.json')
+        # Neither a run over one folder nor one that could not read starts it.
+        self.run_main('--projects', os.path.join(self.home, '.claude', 'projects'))
+        self.assertEqual(ih.read_json(path)['away'], {})
+        shutil.rmtree(os.path.join(self.home, '.claude-team'))
+        self.assert_kept(why='went at once', times=1)
+        self.assertEqual(len(ih.read_json(path)['away']), 1)
+        self.day_passes()
+        # Back, and seen by a one-chat run alone: the next time starts afresh.
+        self.claude(team, home='.claude-team')
+        self.run_main('--session', team)
+        self.assertEqual(ih.read_json(path)['away'], {})
+        shutil.rmtree(os.path.join(self.home, '.claude-team'))
+        self.assert_kept(why='went at once')
+        # A clock that was ahead does not hold them for ever.
+        cache = ih.read_json(path)
+        ih.write_json(path, {**cache, 'away': {k: v + 9 * ih.AWAY_MS for k, v in cache['away'].items()}})
+        self.assert_kept(why='went at once', times=1)
+        self.age()
+        self.day_passes()
+        self.assertEqual(self.run_main()['removed'], 2)
+
+    def test_a_malformed_cache_or_index_stops_nothing(self):
+        self.seed()
+        good = ih.read_json(os.path.join(self.out, 'cache.json'))
+        for bad in ([], 7, {**good, 'away': {'x': 'y'}}, {**good, 'away': []}, {**good, 'had': 7},
+                    {**good, 'had': [['x'], 1, None]}, {**good, 'sessions': []}, {**good, 'sessions': {'k': 1}},
+                    {**good, 'desktop': 1, 'cwds': None, 'codexMeta': 'x'}):
+            with self.subTest(str(bad)[-60:]):
+                ih.write_json(os.path.join(self.out, 'cache.json'), bad)
+                self.assertEqual(self.run_main('--session', B)['failed'], 0)
+                ih.write_json(os.path.join(self.out, 'cache.json'), bad)
+                self.assertEqual(self.run_main()['failed'], 0)
+        for bad in ([], {'sessions': 7, 'hosts': 7}, {'sessions': [1, {'id': A, 'start': 'x'}], 'hosts': [1]}):
+            ih.write_json(os.path.join(self.out, 'sessions.json'), bad)
+            self.assertEqual(self.run_main('--session', B)['failed'], 0)
+
+    def test_homes_that_share_one_folder_keep_the_other(self):
+        self.seed()
+        lone = A[:-1] + '9'
+        other = self.write('.codex-two/archived_sessions/rollout-2026-12-01T10-00-00-%s.jsonl' % lone, {
+            'timestamp': '2026-12-01T10:00:00.000Z', 'type': 'session_meta', 'payload': {'id': lone, 'cwd': '/w'}})
+        self.assertTrue(os.path.exists(other))
+        if os.name == 'nt':
+            self.skipTest('links need a privilege there')
+        os.symlink(os.path.join(self.home, '.codex', 'sessions'), os.path.join(self.home, '.codex-two', 'sessions'))
+        self.run_main()
+        self.assertEqual(self.listed(), sorted([B, C, D, E, lone]))
+
+    def test_archived_rollouts_alone_still_count(self):
+        self.seed()
+        root = os.path.join(self.home, '.codex')
+        os.rename(os.path.join(root, 'sessions'), os.path.join(root, 'archived_sessions'))
+        self.run_main()
+        self.assertIn(C, self.listed())
+        self.assertIn(C, self.replays())
+
+    @unittest.skipIf(os.name == 'nt', 'links need a privilege there')
+    def test_a_linked_year_of_rollouts_is_read(self):
+        self.seed()
+        year, moved = os.path.join(self.home, '.codex', 'sessions', '2026'), os.path.join(self.home, 'moved')
+        os.rename(year, moved)
+        os.symlink(moved, year)
+        os.symlink(os.path.join(self.home, '.codex', 'sessions'), os.path.join(moved, 'round'))
+        self.run_main()
+        self.assertIn(C, self.listed())
+        os.remove(year)
+        os.symlink(os.path.join(self.home, 'not-mounted'), year)
+        self.claude(A)
+        self.run_main('--session', A)
+        os.remove(self.claude(A))
+        self.age()
+        self.assert_kept(why='could not read')
+        self.assertIn(C, self.replays())
+
+    def test_conversations_without_their_list_remove_nothing(self):
+        self.seed()
+        path = os.path.join(self.home, '.gemini', 'antigravity', 'conversation_summaries.db')
+        os.rename(path, path + '-away')
+        self.assert_kept(why='could not read')
+        open(path, 'wb').close()
+        self.assert_kept(why='could not read')
+        self.assertIn(D, self.replays())
+
+    def test_a_chat_that_reads_as_empty_keeps_its_replay(self):
+        self.seed()
+        open(self.claude(B), 'w').close()
+        for _ in range(2):
+            self.run_main()
+            self.assertEqual(self.replays(), [B, C, D, E])   # and the deleted one still goes
+
+    def test_a_packed_rollout_without_the_tool_removes_nothing(self):
+        from unittest import mock
+        self.seed()
+        self.write('.codex/sessions/rollout-2026-12-01T10-00-00-%s.jsonl.zst' % (A[:-1] + '9'))
+        with mock.patch.object(ih, 'ZSTD', None):
+            self.assert_kept(why='could not read')
+
+    @unittest.skipUnless(ih.ZSTD, 'zstd tool not installed')
+    def test_a_damaged_packed_rollout_removes_nothing(self):
+        self.seed()
+        path = self.write('.codex/sessions/rollout-2026-12-01T10-00-00-%s.jsonl.zst' % (A[:-1] + '9'))
+        with open(path, 'wb') as fh:
+            fh.write(b'not packed')
+        self.assert_kept(why='failed')
+
+    @needs_refusal
+    def test_a_chat_that_fails_or_cannot_be_opened_removes_nothing(self):
+        from unittest import mock
+        self.seed()
+
+        def fails(project_dir, folder, sid, account='default'):
+            raise ValueError('bad chat')
+        self.claude(B, 'Changed')
+        with mock.patch.object(ih, 'index_session', fails):
+            self.assert_kept(why='failed')
+        # Each changed since it was last read, so it has to be opened.
+        for write in (lambda: self.claude(B, 'Changed'),
+                      lambda: self.codex(C, {'type': 'CommandExecution', 'command': 'pwd'})):
+            path = write()
+            os.chmod(path, 0)
+            try:
+                with self.subTest(path):
+                    self.assert_kept(why='failed')
+                    self.assertIn(B, self.replays())
+                    self.assertIn(C, self.replays())
+            finally:
+                os.chmod(path, 0o600)
+        self.assertEqual(self.run_main()['removed'], 1)
+
+    def test_a_replay_that_cannot_be_written_removes_nothing(self):
+        from unittest import mock
+        self.seed()
+        self.claude(B, 'Changed')
+        real = ih.write_json
+
+        def locked(path, data):
+            if path.endswith(B + '.json'):
+                raise PermissionError('in use')
+            real(path, data)
+        with mock.patch.object(ih, 'write_json', locked):
+            self.assert_kept(why='could not be written')
+
+    def test_an_unusable_config_removes_nothing(self):
+        self.seed()
+        for text in ('{"remotes": ["far"', '["far"]', '{"remotes": ["far; ls"]}', '{"remotes": [".."]}'):
+            with open(os.path.join(self.out, 'config.json'), 'w') as fh:
+                fh.write(text)
+            with self.subTest(text):
+                self.assert_kept(why='config.json')
+
+    def test_only_its_own_old_replays_are_removed(self):
+        self.seed()
+        folder = os.path.join(self.out, 'replay')
+        mine = {'v': 15, 'id': 'old name', 'cwd': ''}
+        ih.write_json(os.path.join(folder, 'old name.json'), mine)
+        ih.write_json(os.path.join(folder, 'notes.json'), {'mine': 1})
+        ih.write_json(os.path.join(folder, 'other.json'), {'v': 15, 'id': 'not-other'})
+        for name, text in (('notes.txt', 'x'), ('draft.json.tmp', 'x'), (B + '.json.77.tmp', '{"v":15,"id":"%s","ti' % B)):
+            with open(os.path.join(folder, name), 'w') as fh:
+                fh.write(text)
+        os.mkdir(os.path.join(folder, 'sub.json'))
+        with open(os.path.join(self.out, 'AGENTS.md'), 'w') as fh:
+            fh.write('x')
+        for name, text in (('state.json.tmp', '{}'), ('cache.json.12.tmp', '{"theirs":1}'),
+                           ('sessions.json.12.tmp', '{"v":15,"generatedAt":1,"sess')):
+            with open(os.path.join(self.out, name), 'w') as fh:
+                fh.write(text)
+        self.age()
+        for _ in range(6):
+            self.age()   # past the hour a temp file is given
+        # Written while this run was under way, by another.
+        ih.write_json(os.path.join(folder, 'fresh.json'), {'v': 16, 'id': 'fresh'})
+        self.assertEqual(self.run_main()['removed'], 2)   # A, and the old one
+        self.assertEqual(sorted(os.listdir(folder)), sorted(
+            [x + '.json' for x in (B, C, D, E)] + ['notes.json', 'other.json', 'notes.txt', 'draft.json.tmp',
+                                                     'sub.json', 'fresh.json']))
+        self.assertEqual(sorted(n for n in os.listdir(self.out) if n not in ('sessions.json', 'cache.json', 'replay')),
+                         ['AGENTS.md', 'cache.json.12.tmp', 'state.json.tmp'])
+
+    @unittest.skipIf(os.name == 'nt', 'links need a privilege there')
+    def test_nothing_is_removed_through_a_link(self):
+        self.seed()
+        folder = os.path.join(self.out, 'replay')
+        os.rename(folder, os.path.join(self.home, 'elsewhere'))
+        os.symlink(os.path.join(self.home, 'elsewhere'), folder)
+        self.assertEqual(self.run_main()['removed'], 0)
+        self.assertIn(A, self.replays())
+
+    # ---- copies from other machines
+
+    def seed_remote(self):
+        """A local chat and two pulled ones, indexed; then one of those is deleted over there."""
+        far = self.use_remote()
+        self.claude(C)
+        gone = self.far_chat(far, A)
+        self.far_chat(far, B)
+        self.assertEqual(self.run_main()['sessions'], 3)
+        self.assertEqual(self.replays('remote', 'far'), [A, B])
+        self.age()
+        os.remove(gone)
+        return far
+
+    def test_a_chat_deleted_on_a_remote_goes_here_too(self):
+        self.seed_remote()
+        self.assertEqual(self.run_main()['removed'], 2)   # the copy, and the replay made from it
+        self.assertEqual(self.replays(), [B, C])
+        self.assertEqual(self.replays('remote', 'far'), [B])
+
+    def test_a_failed_pull_removes_nothing(self):
+        self.seed_remote()
+        os.remove(self.claude(C))
+        self.ssh_mode('dead')
+        self.assert_kept(why='far was not pulled')   # failed, then resting
+        self.assertEqual(self.replays(), [A, B, C])
+        self.assertEqual(self.replays('remote', 'far'), [A, B])
+
+    def test_a_short_pull_removes_nothing_and_is_asked_for_again(self):
+        far = self.seed_remote()
+        self.far_chat(far, D)
+        self.ssh_mode('short')
+        self.assert_kept(why='far was not pulled')
+        self.assertNotIn(D, ih.read_json(os.path.join(self.out, 'remote', 'far', 'state.json'))['manifest'])
+        self.ssh_mode('up')
+        self.assertEqual(self.run_main()['removed'], 2)
+        self.assertEqual(self.replays(), [B, C, D])
+
+    @needs_refusal
+    def test_a_remote_that_could_not_read_its_own_removes_nothing(self):
+        far = self.seed_remote()
+        projects = os.path.join(far, '.claude', 'projects')
+        os.chmod(projects, 0)
+        self.addCleanup(os.chmod, projects, 0o700)
+        self.assert_kept(why='far could not read all')
+        self.assertEqual(self.replays('remote', 'far'), [A, B])
+
+    def test_a_local_run_leaves_the_copies_alone(self):
+        self.seed_remote()
+        self.claude(D)
+        os.remove(self.claude(C))
+        self.assertEqual(self.run_main('--local-only')['removed'], 1)
+        self.assertEqual(self.replays(), [A, B, D])
+        self.assertEqual(self.replays('remote', 'far'), [A, B])
+
+    def test_a_machine_no_longer_pulled_from_goes_whole(self):
+        self.seed_remote()
+        self.configure()
+        # A folder of somebody else's beside it, as --out may have.
+        other = os.path.join(self.out, 'remote', 'app')
+        os.mkdir(other)
+        ih.write_json(os.path.join(other, 'state.json'), {'theirs': 1})
+        self.age()
+        self.assertEqual(self.run_main()['removed'], 4)
+        self.assertEqual(self.replays(), [C])
+        self.assertEqual(os.listdir(os.path.join(self.out, 'remote')), ['app'])
+        self.assertEqual(os.listdir(other), ['state.json'])
+
+    def test_a_machine_no_longer_pulled_from_waits_for_a_file_in_use(self):
+        from unittest import mock
+        self.seed_remote()
+        self.configure()
+        real = ih.drop
+        with mock.patch.object(ih, 'drop', lambda path: 'replay' not in path and real(path)):
+            self.run_main()
+        self.assertEqual(self.replays('remote', 'far'), [A, B])
+        self.run_main()
+        self.assertFalse(os.path.exists(os.path.join(self.out, 'remote', 'far')))
+
+    def test_a_remote_that_turns_up_empty_is_given_a_day(self):
+        import shutil
+        far = self.seed_remote()
+        shutil.rmtree(os.path.join(far, '.claude'))   # its index with it
+        self.assert_kept(why='went at once')
+        self.assertEqual(self.replays(), [A, B, C])
+        self.assertEqual(self.replays('remote', 'far'), [A, B])
+        self.day_passes()
+        self.assertEqual(self.run_main()['removed'], 4)
+
+    def test_a_held_local_run_counts_no_live_remote_chat(self):
+        from unittest import mock
+        self.seed_remote()
+        self.claude(C, 'Changed')
+        with mock.patch.object(ih, 'index_session', side_effect=ValueError('bad chat')):
+            self.run_main('--local-only')
+        self.assertNotIn('kept', ih.read_json(os.path.join(self.out, 'sessions.json')))
+
+    def test_a_remote_spelt_another_way_is_the_same_folder(self):
+        self.seed_remote()
+        self.configure('FAR')
+        self.run_main()
+        self.assertIn(B, self.replays())
+
+
+class SafeIdTest(HomeCase):
+    BAD = ('../../settings', '..', '/etc/x', 'a/b', 'a\\b', 'ok\n', '', 'a.b', None, 7)
+
+    def test_an_id_is_matched_whole(self):
+        for rid in self.BAD:
+            self.assertFalse(ih.safe_id(rid), rid)
+        for rid in (A, 'agent-' + A, 'x_1'):
+            self.assertTrue(ih.safe_id(rid))
+
+    def assert_untouched(self, settings):
+        self.assertEqual(open(settings).read(), '{"permissions":1}\n')
+        self.assertEqual(self.listed(), [A])
+        self.assertEqual(self.replays(), [A])
+
+    def test_an_antigravity_id_cannot_leave_the_folder(self):
+        self.claude(A)
+        settings = self.write('.claude/settings.json', {'permissions': 1})
+        # A database where the id points, to show it is not opened either.
+        from unittest import mock
+        self.antigravity('../../settings', ('run_command', {'CommandLine': 'ls'}), db_name='x')
+        with mock.patch.object(ih, 'scan_agy', side_effect=AssertionError('opened')):
+            ran = self.run_main()
+        self.assertEqual(ran['failed'], 0)
+        self.assertIn('1 chats left out for an unsafe id', ran['notes'])
+        self.assert_untouched(settings)
+
+    def test_a_codex_id_cannot_leave_the_folder(self):
+        self.claude(A)
+        settings = self.write('.claude/settings.json', {'permissions': 1})
+        bad = '../../settings'
+        os.makedirs(os.path.join(self.home, '.codex', 'sessions'))
+        db = sqlite3.connect(os.path.join(self.home, '.codex', 'state_5.sqlite'))
+        db.execute('CREATE TABLE threads (id, title, created_at_ms)')
+        db.execute('INSERT INTO threads VALUES (?,?,?)', (bad, 'x', 1788831564000))
+        db.commit()
+        db.close()
+        db = sqlite3.connect(os.path.join(self.home, '.codex', 'thread_history_1.sqlite'))
+        db.execute('CREATE TABLE thread_items (thread_id, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json)')
+        db.execute('INSERT INTO thread_items VALUES (?,?,?,?)', (
+            bad, 1, 1788831564000, json.dumps({'type': 'commandExecution', 'command': 'ls'})))
+        db.commit()
+        db.close()
+        self.assertIn('1 chats left out for an unsafe id', self.run_main()['notes'])
+        self.assert_untouched(settings)
+
+    def test_claude_and_cursor_names_are_checked_too(self):
+        self.claude(A)
+        settings = self.write('.claude/settings.json', {'permissions': 1})
+        self.claude('..')
+        self.cursor('a.b', ('Shell', {'command': 'ls'}))
+        self.assertIn('2 chats left out for an unsafe id', self.run_main()['notes'])
+        self.assert_untouched(settings)
+
+    def test_store_refuses_whatever_a_source_lets_through(self):
+        from unittest import mock
+        self.claude(A)
+        settings = self.write('.claude/settings.json', {'permissions': 1})
+
+        def hostile(home):
+            replay = {'v': ih.VERSION, 'id': '../../settings'}
+            yield 'x:1', [1], '../../settings', lambda: (replay, {'id': '../../settings', 'end': 1})
+        with mock.patch.object(ih, 'cursor_chats', hostile):
+            self.run_main()
+        self.assert_untouched(settings)
+
+    def test_a_remotes_ids_are_matched_whole(self):
+        far = self.use_remote()
+        self.far_chat(far, B)
+        self.run_main()
+        folder = os.path.join(self.out, 'remote', 'far')
+        data = ih.read_json(os.path.join(folder, 'sessions.json'))
+        data['sessions'] += [{**data['sessions'][0], 'id': bad} for bad in ('../../../settings', B + '\n')]
+        ih.write_json(os.path.join(folder, 'sessions.json'), data)
+        pull = ih.Remote('far', self.out, __file__, 10)
+        self.assertEqual([r['id'] for r in ih.merge_remote(pull, self.out, set())[0]], [B])
+
+
+class OneChatTest(HomeCase):
+    """Indexing one chat adds to the list; it never stands for the whole of it."""
+
+    def index(self):
+        return ih.read_json(os.path.join(self.out, 'sessions.json'))
+
+    def test_after_an_update_the_list_and_its_time_stay(self):
+        for sid in (A, B, C):
+            self.claude(sid)
+        self.run_main()
+        old = self.index()
+        old.update(v=15, generatedAt=123)
+        for row in old['sessions']:
+            row['title'] = 'See ' + URL
+        ih.write_json(os.path.join(self.out, 'sessions.json'), old)
+        ih.write_json(os.path.join(self.out, 'cache.json'), {'v': 15})
+        for _ in range(2):   # the second has this version's cache, of one chat
+            self.run_main('--session', B)
+            now = self.index()
+            self.assertEqual(self.listed(), [A, B, C])
+            self.assertEqual(now['generatedAt'], 123)
+            self.assertTrue(now['partial'])
+            self.assertEqual(now['hosts'][0]['sessions'], 3)
+            self.assertNotIn('FAKE', json.dumps(now))
+        self.assertEqual(self.run_main()['indexed'], 2)
+        self.assertNotIn('partial', self.index())
+        self.assertGreater(self.index()['generatedAt'], 123)
+
+    def test_with_no_index_yet_it_says_so(self):
+        for sid in (A, B):
+            self.claude(sid)
+        self.run_main('--session', B)
+        self.assertEqual((self.listed(), self.index()['generatedAt'], self.index()['partial']), ([B], 0, True))
+
+    def test_over_a_full_index_only_the_time_stays(self):
+        for sid in (A, B):
+            self.claude(sid)
+        self.run_main()
+        at = self.index()['generatedAt']
+        self.claude(C)
+        self.run_main('--session', C)
+        self.assertEqual(self.listed(), [A, B, C])
+        self.assertEqual(self.index()['generatedAt'], at)
+        self.assertNotIn('partial', self.index())
+
+
 if __name__ == '__main__':
     unittest.main()

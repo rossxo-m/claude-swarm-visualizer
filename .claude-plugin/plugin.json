@@ -1,6 +1,6 @@
 {
   "name": "swarm-visualizer",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": { "name": "rossxo-m" },
   "description": "Watch agents and tool calls in a live Claude Code pane. Replay indexed sessions and explore activity across projects.",
   "types": "./types/index.d.ts",
