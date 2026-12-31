@@ -613,6 +613,21 @@ for (const [name, index, wants] of [
   })
 }
 
+test('chats says what the last refresh could not read, and what is still to come', async ($, on) => {
+  const missed = '2 chats or folders failed'
+  const hosts = [
+    { name: 'here', ok: true },
+    { name: 'far', via: 'far', ok: true, late: 40 },
+  ]
+  engine(on as Stub, [], { sessions: JSON.stringify({ ...JSON.parse(SESSIONS), missed, hosts }) })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-chats' })
+  expect(await appears(ui, { type: 'Text', text: /40 chats from far still to come/ })).toBe(true)
+  expect(await appears(ui, { type: 'Text', text: /Not everything could be read: 2 chats or folders failed/ })).toBe(true)
+  await ui.unmount()
+})
+
 test('replays that could not be removed are owned up to', async ($, on) => {
   const kept = '2 replays of chats no longer found were kept: could not read /x'
   engine(on as Stub, [], { sessions: JSON.stringify({ ...JSON.parse(SESSIONS), kept }) })

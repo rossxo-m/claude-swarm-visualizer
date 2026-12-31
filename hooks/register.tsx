@@ -718,15 +718,26 @@ function scopeButtons(kit: Kit, sources: Sources | undefined, v: View, on: Scope
 }
 
 /**
- * A machine the last refresh could not reach: its chats are older than the
- * rest. And replays it could not be sure enough of to remove.
+ * What the list below may lack: a machine the last refresh could not reach, or
+ * had no time to copy whole, and what it could not read here. `kept` says that
+ * too, and which old replays it left alone because of it.
  */
-function hostNotes(kit: Kit, hosts: HostNote[], kept: string | undefined, now: number): RenderElement | null {
+function hostNotes(
+  kit: Kit,
+  hosts: HostNote[],
+  kept: string | undefined,
+  missed: string | undefined,
+  now: number,
+): RenderElement | null {
   const { Text } = kit
   const notes = hosts
     .filter(h => !h.ok)
     .map(h => `Could not reach ${h.name}${h.at ? `; its chats are from ${fmtAgo(now - h.at)}` : ''}.`)
+  for (const h of hosts) {
+    if (h.late) notes.push(`${h.late} ${h.late === 1 ? 'chat' : 'chats'} from ${h.name} still to come.`)
+  }
   if (kept) notes.push(`${kept}.`)
+  else if (missed) notes.push(`Not everything could be read: ${missed}.`)
   if (notes.length === 0) return null
   return (
     <Text dimColor size="footnote">
@@ -1281,6 +1292,7 @@ function chatsView(
   sources: Sources | undefined,
   hosts: HostNote[],
   kept: string | undefined,
+  missed: string | undefined,
   v: View,
   status: IndexStatus,
   now: number,
@@ -1336,7 +1348,7 @@ function chatsView(
   return (
     <Box flexDirection="column" gap={1}>
       {indexLine(kit, status, now, on.onRefresh)}
-      {hostNotes(kit, hosts, kept, now)}
+      {hostNotes(kit, hosts, kept, missed, now)}
       <Input
         key="chat-search"
         placeholder="Search by title, project or section"
@@ -2258,7 +2270,7 @@ export const register: Register = (on, options) => {
         },
       }
       if (v.mode === 'chats') {
-        body = chatsView(kit, rows, sources, loaded?.hosts ?? [], loaded?.kept, v, status, now, {
+        body = chatsView(kit, rows, sources, loaded?.hosts ?? [], loaded?.kept, loaded?.missed, v, status, now, {
           ...onScope,
           onQuery: text => {
             void update($, view, x => ({ ...x, query: text, page: 0 }))
