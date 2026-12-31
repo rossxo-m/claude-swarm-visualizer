@@ -1707,7 +1707,8 @@ def index_session(project_dir, folder, sid, account='default'):
     events, owners, spawns = [], {}, {}
     info = {'prompts': [], 'sends': [], 'io': []}
     scan_file(main_path, 'main', agents, events, owners, spawns, info)
-    journal = {}
+    # flows: where each agent's own part of info['io'] is.
+    journal, flows = {}, {}
 
     if os.path.isdir(side_dir):
         for root, _dirs, files in os.walk(side_dir):
@@ -1727,7 +1728,9 @@ def index_session(project_dir, folder, sid, account='default'):
                     agents[aid] = Agent(aid)
                 ag = agents[aid]
                 ag.tool_use_id = text_or_none(meta.get('toolUseId'))
+                first = len(info['io'])
                 scan_file(os.path.join(root, name), aid, agents, events, owners, spawns, info)
+                flows.setdefault(aid, []).extend(range(first, len(info['io'])))
                 ag.type = text_or_none(meta.get('agentType')) or ag.type
                 # What it was set to, when none of its requests said what was sent.
                 if ag.effort is None and isinstance(meta.get('effort'), (str, int)) and meta['effort'] != '':
@@ -1755,7 +1758,8 @@ def index_session(project_dir, folder, sid, account='default'):
         for aid in old:
             del agents[aid]
         if old:
-            info['io'] = [x for x in info['io'] if x[0] is not None and x[0] > copied_to]
+            theirs = {i for aid in old for i in flows.get(aid, ())}
+            info['io'] = [x for i, x in enumerate(info['io']) if i not in theirs and x[0] is not None and x[0] > copied_to]
             info['sends'] = [x for x in info['sends'] if x[1] not in old]
     if main.start is None:
         return None
@@ -2552,6 +2556,7 @@ def plan_codex(root):
     packed = [t for t, path in files.items() if not readable(path)]
     if packed:
         unread('%d compressed chats in %s, which need the zstd tool' % (len(packed), root['home']))
+    root['packed'] = packed
     for tid in packed:
         del files[tid]
     metas = {tid: (db_meta(threads.get(tid) or {}) if path.startswith(DB_MARK) else packed_meta(path, root))
@@ -3314,6 +3319,8 @@ class Remote:
                 if isinstance(data, dict) and isinstance(data.get('manifest'), dict):
                     self.manifest = data['manifest']
                     self.host = clip(data['host'], 60) if is_text(data.get('host')) else None
+                    if self.host and self.host.lower() == HOST.lower():
+                        self.host = None   # two machines of one name: its alias tells them apart
                     self.out_dir = text_or_none(data.get('out'))
                     self.complete = data.get('complete') is True
                     self.held = data.get('held') if isinstance(data.get('held'), list) else []
@@ -3385,10 +3392,12 @@ class Remote:
         timer.start()
         stopped = ''
         try:
-            raw = Capped(proc.stdout, room)
+            raw = Capped(proc.stdout)
             with tarfile.open(fileobj=raw, mode='r|') as tar:
                 for member in tar:
-                    raw.expect(member.size)
+                    # The data that follows, which is not what it says for a folder.
+                    raw.expect(tar.offset - member.offset_data)
+                    del tar.members[:]   # it would keep every one
                     name = member.name.replace('\\', '/')
                     while name.startswith('./'):
                         name = name[2:]
@@ -3407,7 +3416,15 @@ class Remote:
                     src = tar.extractfile(member)
                     if src is None:
                         continue
-                    copy_in(src, os.path.join(self.dir, 'sessions.json' if index else os.path.join('replay', name[7:])))
+                    path = os.path.join(self.dir, name.replace('/', os.sep))
+                    copy_in(src, path)
+                    if index:
+                        # Not over the last good copy unless it is one.
+                        if not isinstance(read_dict(path).get('sessions'), list):
+                            say('remote %s: its index is in an unknown shape' % self.alias)
+                            os.remove(path)
+                            continue
+                        os.replace(path, os.path.join(self.dir, 'sessions.json'))
                     room -= member.size
                     came.add(name)
             if not stopped:
@@ -3437,18 +3454,18 @@ class Capped:
 
     SLACK = 1 << 20
 
-    def __init__(self, stream, most):
-        self.stream, self.most, self.taken = stream, most, 0
+    def __init__(self, stream):
+        self.stream, self.taken = stream, 0
         self.expect(0)
 
     def expect(self, size):
-        self.allowed = min(self.most, self.taken + max(0, size)) + self.SLACK
+        self.allowed = self.taken + max(0, size) + self.SLACK
 
     def read(self, size=-1):
         data = self.stream.read(size)
         self.taken += len(data)
         if self.taken > self.allowed:
-            raise OSError('it sent more than it said, or than one pull takes')
+            raise OSError('it sent more than it said')
         return data
 
 
@@ -3691,6 +3708,8 @@ def main(argv):
     had = {source_of(key) for key, old in cache['sessions'].items() if old.get('summary')}
     if isinstance(cache.get('had'), list):
         had.update(name for name in cache['had'] if isinstance(name, str))
+    if forgot:   # what that was gets its day too, from the first run that can look
+        had.add('earlier runs')
     away = {name: at for name, at in cache['away'].items() if isinstance(at, (int, float))}
     there = set()
     # A folder CLAUDE_CONFIG_DIR once named is read from then on: a run started
@@ -3839,8 +3858,10 @@ def main(argv):
                 UNREAD.append(root)   # chats known only there were not seen
             notes.append('%s: thread index unread (%s); used rollout headers' % (os.path.basename(root), db_error))
         tag = 'codex:' + real + '|'
-        if len(UNREAD) > before:
+        packed = cx.get('packed') or []
+        if len(UNREAD) - before > bool(packed):
             short.append(tag)
+        short.extend(tag + tid for tid in packed)
         if cx['items']:
             # Codex may drop a chat from its list and keep what was said in it.
             present.update(str(tid).lower() for tid in cx['items'])

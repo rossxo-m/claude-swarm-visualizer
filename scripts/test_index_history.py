@@ -1850,13 +1850,21 @@ class LeftOutTest(HomeCase):
                         fh.write(text)
                 self.assertEqual(self.run_main()['removed'], 0)
                 self.assertEqual(self.listed(), [A, B])
-        # With the index gone too, that run knows it does not know.
+        # With the index gone too, what they knew of gets its day, whatever runs first.
+        for first in ((), ('--session', A)):
+            with self.subTest(first):
+                self.age()
+                os.remove(cache)
+                os.remove(index)
+                self.run_main(*first)
+                for _ in range(2):
+                    self.age()
+                    self.assertEqual(self.run_main()['removed'], 0)
+                    self.assertEqual(self.replays(), [A, B])
+                    self.assertIn('earlier runs', ih.read_json(index)['kept'])
         self.age()
-        os.remove(cache)
-        os.remove(index)
-        self.assertEqual(self.run_main()['removed'], 0)
-        self.assertEqual(self.replays(), [A, B])
-        self.assertIn('earlier runs', ih.read_json(index)['kept'])
+        DeletionTest.day_passes(self)
+        self.assertEqual(self.run_main()['removed'], 1)
 
     @needs_refusal
     def test_what_cannot_be_read_today_stays_in_the_list(self):
@@ -1876,6 +1884,14 @@ class LeftOutTest(HomeCase):
                 os.chmod(full, 0o700)
         os.rename(rollout, rollout + '.zst')
         with mock.patch.object(ih, 'ZSTD', None):
+            self.run_main()
+        self.assertEqual(self.listed(), [A, C, D])
+        gone = self.codex(E, {'type': 'CommandExecution', 'command': 'ls'})
+        with mock.patch.object(ih, 'ZSTD', None):
+            self.run_main()
+        self.assertEqual(self.listed(), [A, C, D, E])
+        os.remove(gone)
+        with mock.patch.object(ih, 'ZSTD', None):   # one that is gone does not stay for its sake
             self.run_main()
         self.assertEqual(self.listed(), [A, C, D])
         os.remove(rollout + '.zst')   # and once it can be seen to be gone, it goes
@@ -1917,11 +1933,13 @@ class ForkTest(HomeCase):
         for sid in (A, B):
             self.write('.claude/projects/p/%s/subagents/agent-x.meta.json' % sid, {'toolUseId': 'ta'})
             self.write('.claude/projects/p/%s/subagents/agent-late.meta.json' % sid, {'toolUseId': 'tb'})
-            self.write('.claude/projects/p/%s/subagents/agent-late.jsonl' % sid, OutcomeTest.said(OutcomeTest.CALL, at='10:30:00'))
+            self.write('.claude/projects/p/%s/subagents/agent-late.jsonl' % sid, OutcomeTest.said([
+                {'type': 'tool_use', 'id': 'w', 'name': 'Write', 'input': {'file_path': '/w/app/notes.md'}}], at='10:30:00'))
         call = [{'type': 'tool_use', 'id': 'tb', 'name': 'Agent', 'input': {}}]
         rows = self.fork({**OutcomeTest.TASK, 'timestamp': '2026-12-01T11:00:00.000Z'}, late=OutcomeTest.said(call, at='10:20:00'))
         self.assertEqual((rows[A]['agents'], rows[B]['agents']), (2, 0))
         self.assertEqual(rows[B]['start'] - rows[A]['start'], 3600000)
+        self.assertEqual([x for x in ih.read_json(os.path.join(self.out, 'replay', B + '.json'))['io'] if x[0] < 0], [])
 
     def test_one_with_nothing_added_is_still_listed(self):
         rows = self.fork()
@@ -1988,7 +2006,7 @@ class PullTest(HomeCase):
                 info.size = len(data)
                 if change:
                     change(info)
-                tar.addfile(info, io.BytesIO(data))
+                tar.addfile(info, io.BytesIO(data) if data else None)
         self.ssh_mode('hostile')
 
     def test_only_what_was_asked_for_and_within_its_size(self):
@@ -2022,16 +2040,22 @@ class PullTest(HomeCase):
 
         def long_name(info):
             info.type = tarfile.GNUTYPE_LONGNAME
-        self.hostile(('././@LongLink', b'x' * (40 << 20), long_name), ('export.json', b'{}', None))
-        tracemalloc.start()
-        try:
-            self.run_main()
-            most = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-        self.assertLess(most, 20 << 20)
-        self.assertIn('more than it said', ih.read_json(os.path.join(self.out, 'sessions.json'))['hosts'][1]['error'])
-        os.remove(os.path.join(self.out, 'remote', 'far', 'health.json'))
+        long = ('././@LongLink', b'x' * (40 << 20), long_name)
+
+        def folder(info):
+            info.type, info.size = tarfile.DIRTYPE, 60 << 20
+        for before in ((), (('a', b'', folder),)):   # a folder that claims a size has no data
+            with self.subTest(len(before)):
+                self.hostile(*before, long, ('export.json', b'{}', None))
+                tracemalloc.start()
+                try:
+                    self.run_main()
+                    most = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(most, 20 << 20)
+                self.assertIn('more than it said', ih.read_json(os.path.join(self.out, 'sessions.json'))['hosts'][1]['error'])
+                os.remove(os.path.join(self.out, 'remote', 'far', 'health.json'))
         with mock.patch.object(ih, 'MAX_SAID', 20):
             self.run_main()
         self.assertIn('too long', ih.read_json(os.path.join(self.out, 'sessions.json'))['hosts'][1]['error'])
@@ -2045,6 +2069,11 @@ class PullTest(HomeCase):
         self.ssh_mode('says')
         self.run_main()
         self.assertEqual(self.listed(), [A])
+        os.remove(os.path.join(self.out, 'remote', 'far', 'health.json'))
+        self.hostile(('export.json', b'{"v":1,"sessions":5}', None))
+        self.run_main()
+        self.assertIn('error', ih.read_json(os.path.join(self.out, 'sessions.json'))['hosts'][1])
+        self.assertEqual(self.listed(), [A])
 
     def test_a_machine_speaks_for_its_own_chats_alone(self):
         far, mine = self.use_remote(), 'abcdef00-1111-4111-8111-111111111111'
@@ -2054,6 +2083,9 @@ class PullTest(HomeCase):
         self.run_main()
         self.assertEqual(self.listed(), [A, mine])
         self.assertEqual(ih.read_json(os.path.join(self.out, 'replay', mine + '.json'))['title'], 'Written here')
+        # It gave this machine's name for its own.
+        hosts = {r['id']: r['host'] for r in ih.read_json(os.path.join(self.out, 'sessions.json'))['sessions']}
+        self.assertEqual(hosts, {A: 'far', mine: ih.HOST})
         copy = os.path.join(self.out, 'remote', 'far', 'sessions.json')
         data = ih.read_json(copy)
         ih.write_json(copy, {**data, 'sessions': [{**row, 'host': 'third'} for row in data['sessions']]})
