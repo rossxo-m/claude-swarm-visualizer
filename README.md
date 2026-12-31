@@ -51,14 +51,14 @@ A refresh keeps every old replay when it cannot be sure a chat is gone: a folder
 To delete the whole index at once, close the pane and run this. It keeps `config.json`.
 
 ```sh
-cd ~/.claude/swarm-visualizer && rm -rf replay remote sessions.json cache.json
+cd ~/.claude/swarm-visualizer && rm -rf replay remote sessions.json cache.json export.json
 ```
 
 The next refresh rebuilds the index from the chats that still exist. A machine you pull from has an index of its own in the same place, so delete it there too.
 
 Two optional integrations are disabled by default.
 
-- **SSH history** runs the indexer on a trusted host, which writes an index there, and copies that index and its changed replay files back. Use `--remote HOST` instead of `--local-only` for a single pull. A `remotes` list in the index directory’s `config.json` enables pulls on future full refreshes.
+- **SSH history** runs the indexer on a trusted host, which writes an index there, and copies that machine's own rows and changed replay files back. A large first copy may take several refreshes; Chats says how many chats are to come. Use `--remote HOST` instead of `--local-only` for a single pull. A `remotes` list in the index directory’s `config.json` enables pulls on future full refreshes.
 - **ControlCenter** stays off unless you set `controlCenter` to a loopback HTTP(S) origin. This adds a dashboard link containing the session ID. If `~/.controlcenter` exists, the plugin also writes the selected session ID and timestamp to `~/.controlcenter/swarm/selection.json`.
 
 ## Development

@@ -21,6 +21,20 @@ What the pane says about how agents ended.
 - A workflow agent that ends on an API error or a refusal shows as Failed.
 - A finished agent's run time no longer jumps back to its last tool call.
 - Notices that a task ended no longer count as prompts in older transcripts.
+- A run that is stopped goes on from where it was, instead of starting again.
+- A value of an unexpected kind in a transcript, a desktop record, a pulled
+  index, the cache or `config.json` costs that value or row, not the whole run.
+  A chat that can no longer be read stays in the list as it was. Chats says
+  what could not be read.
+- A chat made with `/branch` counts only its own work and is tied to the chat it
+  came from. (One made with `--fork-session` carries no mark of it, and still
+  counts what it copied.)
+- A workflow's agents start when they began, not when the request was typed.
+- `CLAUDE_CONFIG_DIR` is read, and its folder remembered.
+- A run for another machine, or with `--local-only`, keeps the chats this one
+  pulled from others. A pull has size limits, takes only the files it asked for,
+  goes on where the last one stopped, and Chats says how many are to come.
+- A pasted page in a Cursor message no longer holds up the run.
 - Index VERSION 17: every machine reindexes once, as after 0.5.1. Going from
   0.5.0 straight to this version costs one reindex, not two.
 

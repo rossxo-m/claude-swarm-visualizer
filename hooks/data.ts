@@ -63,7 +63,7 @@ export type SessionRow = {
 }
 
 /** One machine the index was gathered from, and how the last pull went. */
-export type HostNote = { name: string; ok: boolean; at?: number; sessions?: number; error?: string }
+export type HostNote = { name: string; ok: boolean; at?: number; sessions?: number; error?: string; late?: number }
 
 export type Scope = { tool: 'all' | ToolKind; host: string; account?: string; section?: string }
 
@@ -209,9 +209,16 @@ let home: string | undefined
 /**
  * The index on disk. `isPartial`: a one-chat run wrote it with no full run of
  * its version behind it. `kept`: how many replays of chats no longer found were
- * not removed, and why.
+ * not removed, and why. `missed`: what the last run could not read.
  */
-type LoadedIndex = { generatedAt: number; rows: SessionRow[]; hosts: HostNote[]; isPartial: boolean; kept?: string }
+type LoadedIndex = {
+  generatedAt: number
+  rows: SessionRow[]
+  hosts: HostNote[]
+  isPartial: boolean
+  kept?: string
+  missed?: string
+}
 let index: LoadedIndex | undefined
 let kin: Kin | undefined
 const replays = new Map<string, Prepared>()
@@ -259,6 +266,7 @@ export async function loadIndex(
       hosts?: HostNote[]
       partial?: boolean
       kept?: string
+      missed?: string
     }
     if (!Array.isArray(parsed.sessions)) return undefined
     index = {
@@ -267,6 +275,7 @@ export async function loadIndex(
       hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
       isPartial: parsed.partial === true,
       ...(typeof parsed.kept === 'string' ? { kept: parsed.kept } : {}),
+      ...(typeof parsed.missed === 'string' ? { missed: parsed.missed } : {}),
     }
     kin = undefined
     historyModel = undefined
