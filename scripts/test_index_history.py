@@ -799,6 +799,22 @@ class CredentialsTest(HomeCase):
         self.assertEqual(ih.base_name('https://h.io/x.md?token=a/FAKETOK'), 'x.md')
         self.assertEqual(ih.place_of(ih.dir_of('Grep', {'path': 'https://u:FAKEPW@h.io/src'}), '/w'), 'https:/h.io')
 
+    def test_text_the_pane_cannot_draw_is_cleaned(self):
+        # The same list is in tests/limits.test.ts.
+        for raw, want in [('\x1b[31mRed\x1b[0m title', 'Red title'), ('\x1b]0;window\x07Title', 'Title'),
+                          ('\x1b]8;;https://h.io/x\x1b\\link\x1b]8;;\x1b\\', 'link'), ('a\x00b\x08c\x7fd\x9be', 'abcde'),
+                          ('half \ud83d here', 'half here'), ('whole \U0001f600 here', 'whole \U0001f600 here'),
+                          ('none \ufffe\uffff', 'none'), ('a\ud83d\ufffeb', 'ab'), ('a\ud83d\ufffe\ude00b', 'ab'), ('https://\x1b[1mu:pw@h.io/x?k=1', 'https://h.io/x')]:
+            self.assertEqual(ih.clip(raw, 99), want)
+        self.claude(A, prompt='\x1b[1mBold\x1b[0m ask \x07now', inp={'description': '\x1b[2mdim\x1b[0m'})
+        self.write('.claude/projects/p/%s/subagents/agent-x.jsonl' % A, OutcomeTest.TASK, OutcomeTest.said(OutcomeTest.ANSWER))
+        self.write('.claude/projects/p/%s/subagents/agent-x.meta.json' % A, {'agentType': '\x1b[1mhelper', 'description': '\x00look'})
+        self.run_main()
+        for name in ('sessions.json', os.path.join('replay', A + '.json')):
+            with open(os.path.join(self.out, name)) as fh:
+                self.assertNotRegex(fh.read(), r'\\u00[01]')
+        self.assertEqual(ih.read_json(os.path.join(self.out, 'sessions.json'))['sessions'][0]['title'], 'Bold ask now')
+
     def test_a_program_is_named_without_the_values_before_it(self):
         for command, want in (
                 ('npm test', 'npm'), ('/usr/bin/env python3', 'env'), ('"C:\\Program Files\\x\\git.exe" log', 'git.exe'),

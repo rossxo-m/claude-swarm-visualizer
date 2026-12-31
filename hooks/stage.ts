@@ -13,10 +13,10 @@
 
 import { isHomeFolder, realAt, toolOf } from './data'
 import type { Folder, HistoryModel, Prepared } from './data'
-import { clip, esc } from './format'
+import { clip, columns, esc } from './format'
 import { historyTies } from './history-ties'
 import { dotsPath, shapesPath } from './stage-paths'
-import { ACCENT, MAIN_COLOR, TOOL_LOOK, PALETTE, SKIN, SPARK_CSS, claudeSparkSvg, colorKeyOf, colorOfAgentKey, foldGroups, groupLabelSvg, iconOf, panelSvg, tallyOf, tallyWords, wordOf } from './graph'
+import { ACCENT, MAIN_COLOR, TOOL_LOOK, PALETTE, SKIN, SPARK_CSS, claudeSparkSvg, colorKeyOf, colorOfAgentKey, foldGroups, groupLabelSvg, iconOf, onLight, panelSvg, tallyOf, tallyWords, wordOf } from './graph'
 import { RING_MAX, TREE, layoutRadial, layoutTree, radialPath, treePath } from './layout'
 import {
   ACTION_KINDS,
@@ -38,7 +38,7 @@ const INK = '#7b818c'
 const FONT = 'font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif"'
 const BASE = `${SKIN}${SPARK_CSS}@keyframes go{to{transform:translateX(var(--to))}}@keyframes lab{from{opacity:0}}`
 /** The engine takes at most 131072 characters; stay clear of it. */
-const MAX_SOURCE = 126_000
+export const MAX_SOURCE = 126_000
 
 export { dotsPath, pathNums, shapesPath } from './stage-paths'
 
@@ -300,7 +300,7 @@ const REPLAY_CSS =
   `.on .rg{stroke:${ACCENT};stroke-width:1.6px;fill:${ACCENT};fill-opacity:.12}.fl .rg{stroke:#ef4444}.ir .rg{stroke:#f59e0b}` +
   '.gy{fill:none;stroke:var(--c);stroke-width:1.35px;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}' +
   `.n{fill:var(--nd)}.on .n{fill:${ACCENT}}.fl .n{fill:#ef4444}.ir .n{fill:#f59e0b}` +
-  '.q{fill:none;stroke:var(--nd);stroke-linecap:round}' +
+  `.q{fill:none;stroke:var(--nd);stroke-linecap:round}.q.on{stroke:${ACCENT}}.q.fl{stroke:#ef4444}.q.ir{stroke:#f59e0b}` +
   '.x{fill:none;stroke-width:1.4px;stroke-linecap:round;stroke-dasharray:1;opacity:0}' +
   '.nm{font-size:11.5px;font-weight:600}.sb{font-size:10px}' +
   FLIGHT_CSS.slice(0, FLIGHT_CSS.indexOf('.ac{'))
@@ -316,6 +316,10 @@ const REPLAY_PLAY_CSS =
   '.a.fl .rg,.o.fl .rg{animation-name:rf}.a.ir .rg,.o.ir .rg{animation-name:ri}' +
   `.a .n,.o .n{fill:${ACCENT};animation:dim .6s ease var(--e,9999s) forwards}` +
   '.a.fl .n,.o.fl .n{animation-name:df}.a.ir .n,.o.ir .n{animation-name:di}' +
+  // Dots that share a path, in a crowd too big to draw one by one.
+  `.q.o,.q.a{stroke:${ACCENT};animation:qd .6s ease var(--e,9999s) forwards}.q.a{animation:lab .4s ease var(--b,0s) both,qd .6s ease var(--e,9999s) forwards}` +
+  '.q.o.fl{animation-name:qf}.q.o.ir{animation-name:qi}.q.a.fl{animation-name:lab,qf}.q.a.ir{animation-name:lab,qi}' +
+  '@keyframes qd{to{stroke:var(--nd)}}@keyframes qf{to{stroke:#ef4444}}@keyframes qi{to{stroke:#f59e0b}}' +
   '.a text{animation:lab .4s ease var(--b,0s) both}' +
   // The light running down a link while its agent works.
   `.rh{fill:none;stroke:#bcd5ff;stroke-linecap:round;stroke-width:2.4px;stroke-dasharray:.07 1.5;vector-effect:non-scaling-stroke;opacity:0;animation:rh 2.2s linear var(--b,0s) var(--n,1)}` +
@@ -332,11 +336,17 @@ const REPLAY_PLAY_CSS =
 
 export function replayStageSvg(o: ReplayStageOptions): string {
   // Full detail first; a picture too long for the engine drops its extras.
-  for (const detail of [2, 1] as const) {
-    const source = drawReplay(o, detail)
+  let source = ''
+  for (const detail of [2, 1, 0] as const) {
+    source = drawReplay(o, detail)
     if (source.length <= MAX_SOURCE) return source
   }
-  return drawReplay(o, 0)
+  // Too many at once even so: agents that start and end about together share
+  // one path, then only every other one is drawn, every fourth, and so on.
+  for (let every = 1; source.length > MAX_SOURCE && every <= 1024; every *= 2) {
+    source = drawReplay(o, 0, every)
+  }
+  return source
 }
 
 /** How an agent ended, as a class: failed red, interrupted orange, else none. */
@@ -346,7 +356,11 @@ function endClass(status: string | undefined): string {
   return ''
 }
 
-function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
+/** Moments an agent of a merged crowd may appear or end at, over one picture. */
+const MERGED_STEPS = 12
+
+/** `merge`: a crowd's agents share paths, every `merge`-th of them drawn; 0 draws each by itself. */
+function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2, merge = 0): string {
   const { p } = o
   const st = stageOf(p)
   const L = st.layout
@@ -422,8 +436,28 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
   const doneDots: string[] = []
   const ghostDots: string[] = []
   const nodes: string[] = []
-  for (const i of st.order) {
+  const merged = new Map<string, string[]>()
+  const step = (ms: number) => sec(until - Math.floor(((until - ms) / Math.max(1, until - t)) * MERGED_STEPS) * ((until - t) / MERGED_STEPS))
+  for (const [nth, i] of st.order.entries()) {
     const sp = p.spans[i]!
+    if (merge > 0 && !tree) {
+      if (nth % merge !== 0) continue
+      const isHere = sp.start <= t
+      const end = endClass(agents[i]!.status)
+      const isOver = sp.end <= t
+      const comes = !isHere && playing && sp.start <= until
+      const attrs = isOver
+        ? `class="q${end}"`
+        : isHere && !playing
+          ? 'class="q on"'
+          : isHere || comes
+            ? `class="q ${isHere ? 'o' : 'a'}${end}" style="${isHere ? '' : `--b:${step(sp.start)};`}${sp.end <= until ? `--e:${step(sp.end)}` : ''}"`
+            : 'class="q" opacity=".22"'
+      const path = merged.get(attrs) ?? []
+      path.push(`M${f(X(i), 1)} ${f(Y(i), 1)}h0`)
+      merged.set(attrs, path)
+      continue
+    }
     const k = st.typeOf[i]!
     const end = endClass(agents[i]!.status)
     const d = hasLinks ? linkOf(i) : ''
@@ -536,7 +570,7 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
     band.push('</g>')
   }
 
-  const timeline = timelinePart(p, W, H + grid.height, t, until, span, playing, detail, css)
+  const timeline = timelinePart(p, W, H + grid.height, t, until, span, playing, detail, css, merge)
   const full = H + grid.height + timeline.height
   const body: string[] = []
   // Links under one transform in world units, strokes kept in pixels.
@@ -547,6 +581,7 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
   // so each group's arc reads whole beside its name.
   if (ghostDots.length > 0) body.push(`<path class="q" opacity=".22" stroke-width="${f(dotR * 1.4, 2)}" d="${ghostDots.join('')}"/>`)
   if (doneDots.length > 0) body.push(`<path class="q" stroke-width="${f(dotR * 2, 2)}" d="${doneDots.join('')}"/>`)
+  for (const [attrs, path] of merged) body.push(`<path ${attrs} stroke-width="${f(dotR * 2, 2)}" d="${path.join('')}"/>`)
   body.push(...nodes, ...notes)
 
   // The chat itself: a ring in its own colour, Claude's spark or Codex's mark.
@@ -633,8 +668,10 @@ function timelinePart(
   playing: boolean,
   detail: number,
   css: string[],
+  every = 0,
 ): { body: string; height: number } {
   const rows = p.rows
+  let barNo = 0
   const dense = rows.length > 14
   // Past the rows a dense plot holds at 8px, the lanes thin so the plot keeps its height.
   const laneH = dense ? Math.min(8, DENSE_PLOT / rows.length) : 12
@@ -672,6 +709,7 @@ function timelinePart(
     const mid = f(y + barH / 2, 1)
     let lastEnd = -10
     for (const lane of row) {
+      if (every > 1 && barNo++ % every !== 0) continue
       const x0 = x(lane.start)
       const real = x(lane.end)
       const x1 = Math.max(x0 + 2.5, real)
@@ -758,7 +796,7 @@ const HISTORY_CSS =
   '.o{fill:var(--c);fill-opacity:.07;stroke:var(--c);stroke-opacity:.45;stroke-width:1;vector-effect:non-scaling-stroke}' +
   '.p{fill:none;stroke:var(--c);stroke-linecap:round}.c,.g{fill:var(--c)}.cr{fill:var(--c);fill-opacity:.32}' +
   '.z{fill-opacity:.5;stroke-opacity:.5}.sq{stroke-linecap:square}' +
-  '.fl{fill:var(--c);font-weight:600;text-anchor:middle}.fl.hm{font-style:italic}' +
+  '.fl{fill:var(--t);font-weight:600;text-anchor:middle}.fl.hm{font-style:italic}@media (prefers-color-scheme:dark){.fl{fill:var(--c)}}' +
   '.k{fill:none;stroke-linecap:round;stroke-width:.11}' +
   `.k0{stroke:${MAIN_COLOR};stroke-opacity:.4}.k1{stroke:${PALETTE[3]};stroke-opacity:.5}.k2{stroke:#6b7280;stroke-opacity:.22}.k3{stroke:${PALETTE[1]};stroke-opacity:.55;stroke-dasharray:.5 .3}` +
   '@media (prefers-color-scheme:dark){.k2{stroke:#a8adb7}}' +
@@ -772,7 +810,11 @@ const HISTORY_PLAY_CSS =
   '@keyframes land{0%{transform:scale(0);opacity:0}45%{transform:scale(2.2);opacity:1;fill:#fff}}' +
   '@keyframes tie{from{stroke-dashoffset:1;stroke-opacity:1;stroke-width:.3}}' +
   '.kf{animation:fade .6s ease var(--b,0s) both}@keyframes fade{from{opacity:0}}' +
-  '@keyframes show{from,to{opacity:1}}'
+  '@keyframes show{from,to{opacity:1}}' +
+  // Reduce Motion: the view and the discs stand as the stretch ends, and a chat
+  // appears in its place on its day without a bounce. The playhead still moves.
+  '@media (prefers-reduced-motion:reduce){.w,.iv,.gw{animation-duration:1ms!important;animation-delay:0s!important}' +
+  '.c,.kn,.kf{animation:fade 1ms linear var(--b,0s) both!important}}'
 
 /** Room asked for ties before old chats are folded into cores. */
 const TIE_RESERVE = 24_000
@@ -803,6 +845,8 @@ export function historyStage(o: HistoryStageOptions): HistoryStage {
     pic = drawHistory(o, 1, keepFor(pic, pic.size + want - MAX_SOURCE, tries))
   }
   if (!fits()) pic = drawHistory(o, 1, 0)
+  // More folders than fit even so: the least busy ones are plain discs.
+  for (let most = 400; pic.size > MAX_SOURCE && most >= 25; most /= 2) pic = drawHistory(o, 1, 0, most)
   const left = MAX_SOURCE - pic.size
   const ties = tiesIn(left)
   return {
@@ -844,7 +888,8 @@ type HistoryPicture = {
   cored: number
 }
 
-function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): HistoryPicture {
+/** `most`: folders drawn in full, busiest first; the rest are discs of one path. */
+function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number, most = Number.POSITIVE_INFINITY): HistoryPicture {
   const { m } = o
   const n = m.days.length
   const W = o.width
@@ -922,7 +967,8 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): Histo
   }
   const label = (name: string, spot: NameSpot) => {
     const isSide = spot.side === 'left' || spot.side === 'right'
-    const anchor = spot.side === 'right' ? ' text-anchor="start"' : spot.side === 'left' ? ' text-anchor="end"' : ''
+    // As a style: the class says `middle`, which an attribute does not outweigh.
+    const anchor = spot.side === 'right' ? ' style="text-anchor:start"' : spot.side === 'left' ? ' style="text-anchor:end"' : ''
     const x = spot.side === 'right' ? 3 : spot.side === 'left' ? -3 : 0
     const y = isSide ? spot.size * 0.35 : spot.isBelow ? spot.size + 3 : -5
     return `<g${unzoom}><text class="fl${spot.isHome ? ' hm' : ''}" font-size="${spot.size}" x="${x}" y="${f(y, 1)}"${anchor}>${name}</text></g>`
@@ -933,6 +979,7 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): Histo
   const hasName = placeNames(m, whole.s)
 
   const out: string[] = []
+  const plain = new Map<string, string>()
   const arrivedAll: number[] = []
   let dotChars = 0
   let dotCount = 0
@@ -942,15 +989,26 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): Histo
     arrivedAll.push(arrived)
     const coming = playing ? countUpTo(folder.rows, row => m.at[row]!, until) - arrived : 0
     if (arrived === 0 && coming === 0) return
-    css.push(`.f${i}{--c:${folder.color}}`)
-    const look = m.by !== 'section' ? '' : folder.isSection ? ' sx' : ' fo'
-    const parts: string[] = [`<g class="f${i}${look}" transform="translate(${f(folder.x, 1)} ${f(folder.y, 1)})">`]
+    if (i >= most) {
+      // No bigger than it is now; one still to come waits for the next picture.
+      if (arrived === 0) return
+      const size = f(2 * m.dot[folder.rows[arrived - 1]!]!.grow, 1)
+      plain.set(size, `${plain.get(size) ?? ''}M${f(folder.x, 1)} ${f(folder.y, 1)}h0`)
+      cored += arrived
+      return
+    }
+    css.push(`.f${i}{--c:${folder.color};--t:${onLight(folder.color)}}`)
+    // By section, what is in none steps back: its disc and dots, not its name.
+    const isFaded = m.by === 'section' && !folder.isSection
+    const look = m.by === 'section' && folder.isSection ? ' sx' : ''
+    const parts: string[] = [`<g class="f${i}${look}" transform="translate(${f(folder.x, 1)} ${f(folder.y, 1)})">${isFaded ? '<g class="fo">' : ''}`]
+    let named = ''
     const now = arrived === 0 ? 0 : m.dot[folder.rows[arrived - 1]!]!.grow
     const name = esc(clip(folder.name, nameRoom(folder)))
     if (coming === 0) {
       parts.push(`<circle class="o" r="${f(now)}"${isHomeFolder(folder.name) ? ' stroke-dasharray="0.6 0.45"' : ''}/>`)
       const spot = hasName[i]
-      if (spot) parts.push(`<g transform="translate(${rimOf(spot, now)})">${label(name, spot)}</g>`)
+      if (spot) named = `<g transform="translate(${rimOf(spot, now)})">${label(name, spot)}</g>`
     } else {
       // The disc grows with each chat that lands; a few of them are enough
       // for keyframes, the growth between is eased by the browser.
@@ -974,13 +1032,13 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): Histo
       css.push(
         `.o${i}{transform:scale(${f(from)});animation:${enter}o${i} ${f(span)}s linear forwards}@keyframes o${i}{${grow.join('')}}`,
       )
-      parts.push(`<circle class="o o${i}" r="1"/>`)
+      parts.push(`<circle class="o gw o${i}" r="1"/>`)
       const spot = hasName[i]
       if (spot) {
         css.push(
           `.y${i}{transform:translate${axis}(${f(sign * from)}px);animation:${enter}y${i} ${f(span)}s linear forwards}@keyframes y${i}{${rise.join('')}}`,
         )
-        parts.push(`<g class="y${i}">${label(name, spot)}</g>`)
+        named = `<g class="gw y${i}">${label(name, spot)}</g>`
       }
     }
     // The oldest chats of a crowded folder sit in a shaded core: they spiral
@@ -1035,7 +1093,7 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): Histo
           : `<circle class="c${tone}" style="--b:${sec(m.at[row]!)}" cx="${f(dot.x, 1)}" cy="${f(dot.y, 1)}" r="${f(dot.r)}"/>`,
       )
     }
-    parts.push('</g>')
+    parts.push(isFaded ? '</g>' : '', named, '</g>')
     out.push(parts.join(''))
   })
 
@@ -1064,6 +1122,7 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number): Histo
     `<style>${css.join('')}</style>`,
     panelSvg(W, H + strip.height, (top + (H - top) / 2) / (H + strip.height)),
     world,
+    ...[...plain].map(([size, d]) => `<path class="nr" fill="none" stroke-opacity=".3" stroke-width="${size}" stroke-linecap="round" d="${d}"/>`),
     ...out,
   ]
   // Ties go between these two: over the folders, under the date.
@@ -1166,18 +1225,25 @@ function nameAt(x: number, y: number, r: number, side: NameSide, size: number, h
  * under its disc, then beside it, then smaller, and only then is left out.
  */
 export function placeNames(m: HistoryModel, scale: number): (NameSpot | false)[] {
+  // One picture may be drawn several times over until it fits: its names stay put.
+  const last = namesPlaced.get(m)
+  if (last?.scale === scale) return last.spots
   const boxes: { x: number; y: number; half: number; h: number }[] = []
   const free = (x: number, y: number, half: number, h: number) =>
     !boxes.some(b => Math.abs(b.x - x) < b.half + half && Math.abs(b.y - y) < (b.h + h) / 2 + 1)
   // A name may not cover another folder's disc of any size worth seeing.
-  const discs = m.folders.map(f => ({ x: f.x * scale, y: f.y * scale, r: f.radius * scale }))
-  const clearOf = (own: number, x: number, y: number, half: number, h: number) =>
-    discs.every((d, k) => {
-      if (k === own || d.r < 2.5) return true
-      const dx = Math.max(Math.abs(d.x - x) - half, 0)
-      const dy = Math.max(Math.abs(d.y - y) - h / 2, 0)
-      return dx * dx + dy * dy > d.r * d.r
-    })
+  const discs = m.folders.map((f, k) => ({ k, x: f.x * scale, y: f.y * scale, r: f.radius * scale })).filter(d => d.r >= 2.5)
+  const clearOf = (own: number, x: number, y: number, half: number, h: number) => {
+    for (const d of discs) {
+      if (d.k === own) continue
+      const dy = (d.y > y ? d.y - y : y - d.y) - h / 2
+      if (dy > d.r) continue
+      const dx = (d.x > x ? d.x - x : x - d.x) - half
+      if (dx > d.r) continue
+      if ((dx > 0 ? dx * dx : 0) + (dy > 0 ? dy * dy : 0) <= d.r * d.r) return false
+    }
+    return true
+  }
   // The biggest folders first, and only a handful: past that, names are noise.
   const order = m.folders.map((_, i) => i).sort((a, b) => m.folders[b]!.radius - m.folders[a]!.radius)
   const spots: (NameSpot | false)[] = m.folders.map(() => false)
@@ -1187,7 +1253,7 @@ export function placeNames(m: HistoryModel, scale: number): (NameSpot | false)[]
     if (!folder.isNamed || named >= MAX_NAMES) continue
     const isHome = isHomeFolder(folder.name)
     found: for (const size of folder.isMajor ? [11, 9.5] : [9.5]) {
-      const half = Math.min(nameRoom(folder), folder.name.length) * size * 0.3 + 3
+      const half = Math.min(nameRoom(folder), columns(folder.name)) * size * 0.3 + 3
       for (const side of SIDES) {
         const c = nameAt(folder.x * scale, folder.y * scale, folder.radius * scale, side, size, half)
         if (!free(c.x, c.y, half, size + 2) || !clearOf(i, c.x, c.y, half, size + 2)) continue
@@ -1198,8 +1264,11 @@ export function placeNames(m: HistoryModel, scale: number): (NameSpot | false)[]
       }
     }
   }
+  namesPlaced.set(m, { scale, spots })
   return spots
 }
+
+const namesPlaced = new WeakMap<HistoryModel, { scale: number; spots: (NameSpot | false)[] }>()
 
 /** Folder names a history picture writes at most. */
 const MAX_NAMES = 14

@@ -6,7 +6,7 @@
 import type { ToolKind } from './graph'
 import type { EngineInterface } from 'claude-code'
 
-import { dayOf } from './format'
+import { dayOf, parseTidy } from './format'
 import { PALETTE, OTHER_COLOR, colorKeyOf, colorOfAgentKey, MAIN_COLOR } from './graph'
 import { GOLD, pack } from './layout'
 
@@ -260,7 +260,7 @@ export async function loadIndex(
   try {
     const text = await readAll($, `${await dataDir($)}/sessions.json`)
     if (text === undefined) return undefined
-    const parsed = JSON.parse(text) as {
+    const parsed = parseTidy(text) as {
       generatedAt?: number
       sessions?: SessionRow[]
       hosts?: HostNote[]
@@ -440,7 +440,7 @@ async function readReplay($: EngineInterface, id: string): Promise<Replay | unde
   try {
     const text = await readAll($, `${await dataDir($)}/replay/${id}.json`)
     if (text === undefined) return undefined
-    const replay = JSON.parse(text) as Replay
+    const replay = parseTidy(text) as Replay
     if (!Array.isArray(replay.agents) || replay.agents.length === 0) return undefined
     if (replay.tool === undefined) replay.tool = index?.rows.find(r => r.id === id)?.tool
     return replay
@@ -679,7 +679,24 @@ const MAX_MESSAGE_TIES = 300
 export const dotRadius = (agents: number): number =>
   agents <= 0 ? 0.36 : agents <= 5 ? 0.52 : agents <= 30 ? 0.72 : 0.95
 
-export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): HistoryModel | undefined {
+/** Days a calendar covers at most: five years. A picture of more is too big to draw. */
+export const MAX_DAYS = 1830
+
+/**
+ * The first and last day to show of a history longer than that: the five years
+ * up to its newest day. A day still to come is a wrong clock's (tomorrow may be
+ * another time zone's), and only counts when there is no other. A chat dated
+ * outside the span stands on its first or last day.
+ */
+function spanOf(rows: readonly SessionRow[], first: number, last: number, now: number): [number, number] {
+  const today = dayOf(now) + 1
+  let newest = Number.NEGATIVE_INFINITY
+  for (const r of rows) for (const a of r.act ?? []) if (a[0] <= today) newest = Math.max(newest, a[0])
+  const end = Number.isFinite(newest) ? newest : last
+  return [Math.max(first, end - MAX_DAYS + 1), end]
+}
+
+export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder', now = Date.now()): HistoryModel | undefined {
   if (historyModel && historyModel.rows === rows && historyModel.by === by) return historyModel
   let first = Number.POSITIVE_INFINITY
   let last = Number.NEGATIVE_INFINITY
@@ -690,6 +707,7 @@ export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): H
     }
   }
   if (!Number.isFinite(first)) return undefined
+  if (last - first >= MAX_DAYS) [first, last] = spanOf(rows, first, last, now)
   const count = last - first + 1
 
   // When each chat arrived: its local day, and how far into that day.
@@ -767,7 +785,11 @@ export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): H
     let isFirst = true
     for (const [day, tools, agents] of r.act ?? []) {
       const d = days[day - first]
-      if (!d) continue
+      if (!d) {
+        if (isFirst) startedOn[day < first ? 0 : count - 1]!++
+        isFirst = false
+        continue
+      }
       d.sessions.push({ row, tools, agents })
       d.tools += tools
       d.agents += agents
@@ -787,10 +809,13 @@ export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): H
     totals.push({ chats, agents, tools })
   })
   const marks: HistoryModel['marks'] = []
+  // Past two years a month's name has no room: a year's stands at each January.
+  const byYear = count > 740
   for (let i = 0; i < count; i++) {
     const date = new Date(Date.UTC(1970, 0, 1 + first + i))
+    if (byYear && date.getUTCMonth() !== 0) continue
     if (date.getUTCDate() === 1 || i === 0) {
-      const text = MONTHS[date.getUTCMonth()]!
+      const text = byYear ? String(date.getUTCFullYear()) : MONTHS[date.getUTCMonth()]!
       if (marks.length === 0 || i - marks[marks.length - 1]!.day > 6) marks.push({ day: i, text })
       else marks[marks.length - 1] = { day: i, text }
     }

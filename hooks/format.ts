@@ -44,21 +44,78 @@ function urlRest(rest: string): string {
 export const stripUrls = (s: string): string =>
   s.includes('://') ? s.replace(URL_REST_RE, url => `://${urlRest(url.slice(3))}`) : s
 
-/** Text cut to fit, its URLs stripped: strip before any other cut. */
+// A terminal's colour codes and window titles, whole.
+const ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g
+// What no text may hold for the host to draw it: control characters, halves of
+// a character, and the two that are none. Those two become a control character
+// first: beside one, some engines miss half a character.
+const NONE_RE = /[\ufffe\uffff]/g
+const CONTROL_RE = /[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]|\p{Cs}/gu
+// Whether any of that may be there: most text has none.
+const ODD_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]/
+const BREAK_RE = /[\x0b\x0c\x1c-\x1f\x85]/g
+
+/** Text the host can draw. The same rule as `tidy` in scripts/index_history.py. */
+export const tidy = (s: string): string =>
+  ODD_RE.test(s) ? s.replace(ESCAPE_RE, '').replace(BREAK_RE, ' ').replace(NONE_RE, '\0').replace(CONTROL_RE, '') : s
+
+/** A stored file's text as JSON, its strings tidied where one needs it. */
+export const parseTidy = (text: string): unknown =>
+  /\\u00(?:[01][0-9a-f]|7f|[89][0-9a-f])|\\uff(?:fe|ff)|\\ud[89ab]..(?!\\ud[c-f])|(?<!\\ud[89ab]..)\\ud[c-f]/i.test(text)
+    ? JSON.parse(text, (_key, value: unknown) => (typeof value === 'string' ? tidy(value) : value))
+    : JSON.parse(text)
+
+/** How many columns a character takes: two for one of the wide scripts, or an emoji. */
+const columnsOf = (code: number): number =>
+  code >= 0x1100 &&
+  (code <= 0x115f ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1faff) ||
+    (code >= 0x20000 && code <= 0x3fffd))
+    ? 2
+    : 1
+
+/** How wide text is drawn, in columns. */
+export function columns(s: string): number {
+  let n = 0
+  for (const c of s) n += columnsOf(c.codePointAt(0)!)
+  return n
+}
+
+/**
+ * Text cut to `n` columns between whole characters, tidied and its URLs
+ * stripped: both before any cut.
+ */
 export const clip = (text: string, n: number): string => {
-  const s = stripUrls(text)
-  return s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s
+  const s = stripUrls(tidy(text))
+  // No text is wider than twice its length.
+  if (s.length * 2 <= n || columns(s) <= n) return s
+  let out = ''
+  let used = 0
+  for (const c of s) {
+    used += columnsOf(c.codePointAt(0)!)
+    if (used > Math.max(1, n - 1)) break
+    out += c
+  }
+  return `${out}…`
 }
 
 export const esc = (s: string): string =>
-  s
+  tidy(s)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 
-export const plural = (n: number, one: string, many = `${one}s`): string =>
-  `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
+/** 950, 1,200. Asking the locale costs more than the rest of a live row: only where it matters. */
+export const fmtCount = (n: number): string => (n < 1000 ? String(n) : n.toLocaleString('en-US'))
+
+export const plural = (n: number, one: string, many = `${one}s`): string => `${fmtCount(n)} ${n === 1 ? one : many}`
 
 /** 950 → 950, 19_400 → 19k, 1_000_000 → 1M, 1_250_000 → 1.3M. */
 export function fmtTokens(n: number): string {

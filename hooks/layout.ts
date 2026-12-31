@@ -48,49 +48,72 @@ export function pack(
     if (cell) cell.push(i)
     else grid.set(key, [i])
   }
-  const fits = (qx: number, qy: number, r: number) => {
+  // 0 when a circle of radius r fits there, 1 when it does not, 2 when not even
+  // the smallest would, now or later.
+  const clash = (qx: number, qy: number, r: number): 0 | 1 | 2 => {
     const cx = cellOf(qx)
     const cy = cellOf(qy)
+    let found: 0 | 1 = 0
     for (let dx = -1; dx <= 1; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
         const cell = grid.get(keyOf(cx + dx, cy + dy))
         if (!cell) continue
         for (const j of cell) {
-          const need = r + pr[j]! + gap
           const ox = qx - px[j]!
           const oy = qy - py[j]!
-          if (ox * ox + oy * oy < need * need) return false
+          const apart = ox * ox + oy * oy
+          const least = narrowest + pr[j]! + gap
+          if (apart < least * least) return 2
+          const need = r + pr[j]! + gap
+          if (apart < need * need) found = 1
         }
       }
     }
-    return true
+    return found
   }
   if (hole > 0) put(0, 0, hole)
 
-  const taken = new Set<number>()
-  let first = 0
+  // Spots passed over that a smaller circle may still take, nearest the centre
+  // first; past them, every spot from `next` on is untried. A spot inside a
+  // placed circle is dropped for good: trying those again for each circle took
+  // most of the time.
+  let open: { x: number; y: number }[] = []
+  let next = 0
+  let last = Number.POSITIVE_INFINITY
+  // Those before this one were too tight for a circle no larger than this.
+  let from = 0
   for (const r of radii) {
-    let qx = 0
-    let qy = 0
-    let k = first
-    for (let tries = 0; tries < 60_000; k++) {
-      if (taken.has(k)) continue
-      tries++
-      const rad = Math.sqrt(hole * hole + (k * spot) / Math.PI)
-      const ang = k * GOLD
-      qx = rad * Math.cos(ang)
-      qy = rad * Math.sin(ang)
-      if (fits(qx, qy, r)) {
-        taken.add(k)
-        break
-      }
-      // A spot too tight for the smallest circle is too tight for all.
-      if (r <= narrowest) taken.add(k)
+    if (r < last) from = 0
+    last = r
+    let at: { x: number; y: number } | undefined
+    const kept = open.slice(0, from)
+    let k = from
+    for (; k < open.length && !at; k++) {
+      const spotAt = open[k]!
+      const hit = clash(spotAt.x, spotAt.y, r)
+      if (hit === 0) at = spotAt
+      else if (hit === 1) kept.push(spotAt)
     }
-    put(qx, qy, r)
-    x.push(qx)
-    y.push(qy)
-    while (taken.has(first)) first++
+    from = kept.length
+    for (; k < open.length; k++) kept.push(open[k]!)
+    open = kept
+    for (let tries = 0; tries < 60_000 && !at; tries++) {
+      const rad = Math.sqrt(hole * hole + (next * spot) / Math.PI)
+      const ang = next * GOLD
+      next++
+      const spotAt = { x: rad * Math.cos(ang), y: rad * Math.sin(ang) }
+      const hit = clash(spotAt.x, spotAt.y, r)
+      if (hit === 0) at = spotAt
+      else if (hit === 1) {
+        open.push(spotAt)
+        from = open.length
+      }
+    }
+    // No room in 60,000 more spots: the outermost of them, on top of another.
+    at ??= open[open.length - 1] ?? { x: 0, y: 0 }
+    put(at.x, at.y, r)
+    x.push(at.x)
+    y.push(at.y)
   }
   return { x, y }
 }

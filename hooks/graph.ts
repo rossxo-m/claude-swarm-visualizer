@@ -4,7 +4,7 @@
 // light and dark alike, and a stylesheet lifts it where the frame reports a
 // dark scheme. Status colours are mid-tones for the same reason.
 
-import { clip, esc } from './format'
+import { clip, columns, esc, fmtCount } from './format'
 import { MAX_GROUPS, TREE, layoutRadial, layoutTree, radialPath, treePath } from './layout'
 import { FLIGHT_CSS, MARK_DOT, countedTileSvg, flightPath, landingX, placeGrid } from './places'
 
@@ -28,6 +28,33 @@ const STATUS_COLOR: Record<string, string> = {
 
 /** One colour for whatever runs now: its node's ring and its link. */
 export const ACCENT = '#3b82f6'
+
+/** The host's own text colour for a status, which follows its light or dark theme. */
+export const textOfStatus = (status: string): string => {
+  const kind = TALLIED[status] ?? 'unknown'
+  return kind === 'running' ? 'suggestion' : kind === 'waiting' ? 'warning' : kind === 'done' ? 'success' : kind === 'failed' || kind === 'stopped' ? 'error' : 'inactive'
+}
+
+/** How light a colour is, as contrast is measured. */
+function luminance(rgb: readonly number[]): number {
+  const [r, g, b] = rgb.map(v => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4))
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!
+}
+
+const darker = new Map<string, string>()
+
+/** A colour darkened until words in it read on the light panel: 4.5 to 1. */
+export function onLight(color: string): string {
+  const hit = darker.get(color)
+  if (hit) return hit
+  let rgb = [1, 3, 5].map(i => Number.parseInt(color.slice(i, i + 2), 16))
+  if (rgb.some(v => Number.isNaN(v))) return color
+  const panel = luminance([0xf7, 0xf7, 0xf5])
+  while ((panel + 0.05) / (luminance(rgb) + 0.05) < 4.5) rgb = rgb.map(v => Math.floor(v * 0.94))
+  const made = `#${rgb.map(v => v.toString(16).padStart(2, '0')).join('')}`
+  darker.set(color, made)
+  return made
+}
 
 /** A status in a word, for `wordOf`. */
 export const STATUS_WORDS: Record<string, string> = {
@@ -93,7 +120,7 @@ export function tallyOf(list: Iterable<{ status?: string }>): Tally {
 export const tallyWords = (n: Tally, always: readonly (keyof Tally)[] = []): string =>
   (Object.keys(n) as (keyof Tally)[])
     .filter(k => n[k] > 0 || always.includes(k))
-    .map(k => `${n[k].toLocaleString('en-US')} ${k}`)
+    .map(k => `${fmtCount(n[k])} ${k}`)
     .join(' · ')
 
 /** Ten hues that hold apart on a dark or a light ground. */
@@ -243,6 +270,8 @@ export const SKIN =
   'svg{--ln:#c6cad1;--nd:#9ba1ab;--pn:#f7f7f5}' +
   '.ink{fill:#23262c}.dim{fill:#667085}.rule{stroke:#667085}.ln{stroke:var(--ln)}.nr{stroke:var(--nd)}.nf{fill:var(--nd)}' +
   '.pn{fill:#f7f7f5;stroke:#1f232826}.bg{fill:#f7f7f5}.cut{stroke:#f7f7f5}.pill{fill:#e7e7e3}.gl{stop-color:#fff}' +
+  // Words in a colour: a darker shade of it on the light panel.
+  `.tr{fill:${onLight(ACCENT)}}.tb{fill:${onLight(STATUS_COLOR.failed!)}}@media (prefers-color-scheme:dark){.tr{fill:${ACCENT}}.tb{fill:${STATUS_COLOR.failed}}}` +
   '.hal{paint-order:stroke;stroke:var(--pn);stroke-width:4px;stroke-linejoin:round}' +
   '@media (prefers-color-scheme:dark){svg{--ln:#42464f;--nd:#6c727e;--pn:#1c1d21}' +
   '.ink{fill:#f2f3f5}.dim{fill:#a3a8b3}.rule{stroke:#8f96a3}' +
@@ -448,6 +477,17 @@ type Folding = {
  * then finished agents next to each other in time gather into one row.
  */
 export function liveRows(input: readonly SwarmNode[]): SwarmNode[] {
+  // Asked for the height and again for the picture.
+  const hit = rowsOf.get(input)
+  if (hit) return hit
+  const rows = foldRows(input)
+  rowsOf.set(input, rows)
+  return rows
+}
+
+const rowsOf = new WeakMap<readonly SwarmNode[], SwarmNode[]>()
+
+function foldRows(input: readonly SwarmNode[]): SwarmNode[] {
   const nodes = [...input].sort(byStart)
   const folding: Folding = { stages: new Set(), gather: false }
   let rows = buildRows(nodes, folding)
@@ -482,7 +522,22 @@ function buildRows(nodes: readonly SwarmNode[], folding: Folding): SwarmNode[] {
   }
   const runs = group(runKey)
   const stages = group(stageKey)
-  const isDone = (list: readonly SwarmNode[]) => !list.some(m => ['running', 'waiting', 'idle'].includes(TALLIED[m.status] ?? ''))
+  // Asked of each agent's list again and again: answered once a list.
+  const doneLists = new Map<readonly SwarmNode[], boolean>()
+  const isDone = (list: readonly SwarmNode[]): boolean => {
+    const known = doneLists.get(list)
+    if (known !== undefined) return known
+    const done = !isAnyLeft(list)
+    doneLists.set(list, done)
+    return done
+  }
+  const flatLists = new Map<readonly SwarmNode[], boolean>()
+  const isFlatRun = (list: readonly SwarmNode[]): boolean => {
+    const known = flatLists.get(list) ?? list.every(m => !m.stage)
+    flatLists.set(list, known)
+    return known
+  }
+  const isAnyLeft = (list: readonly SwarmNode[]) => list.some(m => ['running', 'waiting', 'idle'].includes(TALLIED[m.status] ?? ''))
   const dots = (list: readonly SwarmNode[]) => list.map(m => ({ id: m.id, status: m.status, label: m.label }))
   const named = (list: readonly SwarmNode[]) =>
     list.slice(0, 12).map(m => `\n${wordOf(m.status)}: ${m.label}`).join('') + (list.length > 12 ? `\nand ${list.length - 12} more` : '')
@@ -543,7 +598,7 @@ function buildRows(nodes: readonly SwarmNode[], folding: Folding): SwarmNode[] {
     const stage = stageKey(node)
     const runList = runs.get(run)!
     // A run whose agents name no stage has them right under its own row.
-    const isFlat = runList.every(m => !m.stage)
+    const isFlat = isFlatRun(runList)
     const runDone = isDone(runList)
     if (!seen.has(run)) {
       seen.add(run)
@@ -816,7 +871,7 @@ function treeSvg(nodes: readonly SwarmNode[], o: SwarmOptions): string {
     if (sub) {
       out.push(
         node.status === 'running'
-          ? `<text x="${n1(tx)}" y="${n1(y + 11)}" font-size="10" fill="${ACCENT}">${esc(sub)}</text>`
+          ? `<text class="tr" x="${n1(tx)}" y="${n1(y + 11)}" font-size="10" fill="${ACCENT}">${esc(sub)}</text>`
           : `<text class="dim" x="${n1(tx)}" y="${n1(y + 11)}" font-size="10" fill="${INK}">${esc(sub)}</text>`,
       )
     }
@@ -912,15 +967,15 @@ export function groupLabelSvg(cx: number, cy: number, mid: number, edge: number,
   let x = cx + cos * edge
   const y = cy + sin * edge + (sin < -0.5 ? -6 : sin > 0.5 ? 10 : 0)
   const shown = clip(name, anchor === 'middle' ? 26 : 18)
-  const wide = Math.max(shown.length * 6.4, (lead.length + live.length + bad.length) * 5.4)
+  const wide = Math.max(columns(shown) * 6.4, (lead.length + live.length + bad.length) * 5.4)
   if (anchor === 'start') x = Math.min(x, w - 8 - wide)
   else if (anchor === 'end') x = Math.max(x, 8 + wide)
   else x = Math.max(8 + wide / 2, Math.min(w - 8 - wide / 2, x))
   return (
     `<text class="ink hal" x="${n1(x)}" y="${n1(y - 1)}" text-anchor="${anchor}" font-size="11" font-weight="600" fill="${INK}">${esc(shown)}</text>` +
     `<text class="dim hal" x="${n1(x)}" y="${n1(y + 11)}" text-anchor="${anchor}" font-size="10" fill="${INK}">${esc(lead)}${
-      live ? `<tspan fill="${ACCENT}">${esc(live)}</tspan>` : ''
-    }${bad ? `<tspan fill="${STATUS_COLOR.failed}">${esc(bad)}</tspan>` : ''}</text>`
+      live ? `<tspan class="tr" fill="${ACCENT}">${esc(live)}</tspan>` : ''
+    }${bad ? `<tspan class="tb" fill="${STATUS_COLOR.failed}">${esc(bad)}</tspan>` : ''}</text>`
   )
 }
 

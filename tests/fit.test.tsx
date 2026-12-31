@@ -45,10 +45,10 @@ const SESSIONS = JSON.stringify({
 
 type Stub = (event: string, hook: (...a: any[]) => unknown) => void
 
-function engine(on: Stub) {
+function engine(on: Stub, agents: object[] = []) {
   on('command.register', () => ({ value: { command: 'swarm' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('agent.list', () => ({ value: [] }))
+  on('agent.list', () => ({ value: agents }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.now', () => ({ value: NOW }))
   on('session.id', () => ({ value: 'live-session' }))
@@ -102,5 +102,20 @@ test('a wide pane widens its place tiles and lists more recent calls', async ($,
   // All twenty calls, not the last eight: each row has its dot.
   const dots = await ui.findAll({ type: 'Text', text: '●' })
   expect(dots.length).toBeGreaterThan(19)
+  await ui.unmount()
+})
+
+test('a picture past what the host takes leaves a line in its place, and the buttons', async ($, on) => {
+  const agents = Array.from({ length: 9000 }, (_, i) => ({
+    id: `a${i}`, type: 'worker', description: `Agent ${i}`, label: `Agent ${i}`, status: 'running', tokenCount: 0, tokenSamples: [], startTime: NOW,
+  }))
+  engine(on as Stub, agents)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({
+    plugin: 'swarm-visualizer', component: 'Pane', requestId: 'swarm', surface: 'desktop',
+    props: { title: 'Swarm', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  } as never)
+  expect(await appears(ui, { type: 'Text', text: /too much here to draw/ })).toBe(true)
+  expect(await appears(ui, { type: 'Button', key: 'tab-chats' })).toBe(true)
   await ui.unmount()
 })

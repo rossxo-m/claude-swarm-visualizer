@@ -153,32 +153,24 @@ test('a write that fails, or an engine that cannot answer, leaves the pane alone
   expect(await sidebarUrlFor(machine([]), 'http://localhost:3200')).toBe(`http://localhost:3200/swarm?session=${ID}`)
 })
 
-test('a pane that comes back into view reports its session; one drawn steadily does not', async () => {
+test('being drawn says nothing; leaving the minimised form does', async () => {
   resetBridge()
   const m = machine(['/Users/x/.controlcenter'])
 
-  // First drawn: it is in view.
-  expect(await notePaneDrawn(m, 'dock')).toBe(true)
-  // Redrawn every second while it stays in view: no further writes.
-  for (let i = 0; i < 30; i++) {
-    m.at.now += 1_000
+  // An idle pane is redrawn every fifteen seconds, looked at or not.
+  for (let i = 0; i < 10; i++) {
     expect(await notePaneDrawn(m, 'dock')).toBe(false)
+    m.at.now += 15_000
   }
-  expect(m.written.length).toBe(1)
+  expect(m.written.length).toBe(0)
 
-  // Minimized: a widget is not the session in front.
-  m.at.now += 60_000
   expect(await notePaneDrawn(m, 'widget')).toBe(false)
   m.at.now += 1_000
-  expect(await notePaneDrawn(m, 'widget')).toBe(false)
-  // Restored from the widget: back in view.
-  m.at.now += 1_000
+  // Restored from the widget: the person did that.
   expect(await notePaneDrawn(m, 'dock')).toBe(true)
-
-  // Undrawn for a while (another session was on screen), then drawn again.
   m.at.now += 90_000
-  expect(await notePaneDrawn(m, 'inline')).toBe(true)
-  expect(m.written.length).toBe(3)
+  expect(await notePaneDrawn(m, 'inline')).toBe(false)
+  expect(m.written.length).toBe(1)
 })
 
 // The wiring, through the engine: a surface joining the session, a prompt
@@ -240,8 +232,14 @@ test('an opted-in bridge reports the foreground session', { options: { controlCe
   await new Promise<void>(done => setTimeout(() => done(), 40))
   expect(written.length).toBe(2)
 
+  // Drawing the pane says nothing of who is looking; a press in it does.
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  await new Promise<void>(done => setTimeout(() => done(), 40))
+  expect(written.length).toBe(2)
+  await ui.press({ key: 'tab-chats' })
   expect(await settles(written, 3)).toBe(true)
+  await ui.press({ key: 'replay-this' })
+  expect(await settles(written, 4)).toBe(true)
   const link = (await ui.find({ type: 'Link' })) as { props: { href?: string; label?: string } } | undefined
   expect(link?.props.label).toBe('Open in ControlCenter')
   expect(link?.props.href).toBe(`http://localhost:3200/swarm?session=${ID}`)

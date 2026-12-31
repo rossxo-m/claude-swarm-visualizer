@@ -51,6 +51,7 @@ import {
   isNoiseTool,
   plural,
   stripUrls,
+  tidy,
 } from './format'
 import {
   ACCENT,
@@ -59,6 +60,7 @@ import {
   colorKeyOf,
   colorOfAgentKey,
   colorOfStatus,
+  textOfStatus,
   glyphOf,
   isBad,
   isLive,
@@ -324,8 +326,8 @@ const toSwarm = (a: AgentInfo): SwarmAgent => ({
   id: a.id,
   parentId: a.parentId,
   type: a.type,
-  description: a.description,
-  label: a.label.split('\n')[0] ?? a.description,
+  description: tidy(a.description),
+  label: tidy(a.label.split('\n')[0] ?? a.description),
   status: a.status,
   model: a.model,
   // What it was last sent with, else what it was set to.
@@ -790,14 +792,19 @@ function heading(kit: Kit, text: string, aside?: RenderElement): RenderElement {
   )
 }
 
+/** The longest picture the host takes. */
+const HOST_LIMIT = 131_072
+
 function picture(
   kit: Kit,
   source: string,
   alt: string,
   extra?: { height?: number; width?: number; isInteractive?: boolean },
 ) {
-  const { Box, Svg } = kit
+  const { Box, Svg, Text } = kit
   if (!Svg) return null
+  // The host drops the whole pane, its buttons too, over one picture too big.
+  if (source.length > HOST_LIMIT) return <Text dimColor>There is too much here to draw as one picture.</Text>
   return (
     <Box flexDirection="row" justifyContent="center">
       <Svg source={source} alt={alt} width={extra?.width} height={extra?.height} isInteractive={extra?.isInteractive} />
@@ -960,7 +967,8 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
   const nameOf = (id: string) =>
     id === MAIN ? 'Main' : (list.find(a => a.id === id)?.description ?? 'Agent')
   // A handful of agents sit in two wings of rows: tall enough for the rows.
-  const graphH = liveGraphHeight(liveNodes(list), px)
+  const nodes = liveNodes(list)
+  const graphH = liveGraphHeight(nodes, px)
 
   const summary =
     list.length === 0 ? (
@@ -968,16 +976,16 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
     ) : (
       <Box flexDirection="row" gap={2} flexWrap="wrap">
         <Text weight="semibold">{plural(list.length, 'agent')}</Text>
-        <Text color={tally.running > 0 ? colorOfStatus('running') : undefined} dimColor={tally.running === 0}>
+        <Text color={tally.running > 0 ? textOfStatus('running') : undefined} dimColor={tally.running === 0}>
           {`${tally.running} running`}
         </Text>
-        {tally.waiting > 0 && <Text color={colorOfStatus('waiting')}>{`${tally.waiting} waiting`}</Text>}
+        {tally.waiting > 0 && <Text color={textOfStatus('waiting')}>{`${tally.waiting} waiting`}</Text>}
         {tally.idle > 0 && <Text dimColor>{`${tally.idle} idle`}</Text>}
-        <Text color={tally.done > 0 ? colorOfStatus('completed') : undefined} dimColor={tally.done === 0}>
+        <Text color={tally.done > 0 ? textOfStatus('completed') : undefined} dimColor={tally.done === 0}>
           {`${tally.done} done`}
         </Text>
-        {tally.failed > 0 && <Text color={colorOfStatus('failed')}>{`${tally.failed} failed`}</Text>}
-        {tally.stopped > 0 && <Text color={colorOfStatus('killed')}>{`${tally.stopped} stopped`}</Text>}
+        {tally.failed > 0 && <Text color={textOfStatus('failed')}>{`${tally.failed} failed`}</Text>}
+        {tally.stopped > 0 && <Text color={textOfStatus('killed')}>{`${tally.stopped} stopped`}</Text>}
         {tally.unknown > 0 && <Text dimColor>{`${tally.unknown} unknown`}</Text>}
         <Text dimColor>{`${fmtTokens(tokens)} tokens`}</Text>
         {cost > 0 && <Text dimColor>{fmtCost(cost)}</Text>}
@@ -995,7 +1003,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       <Box flexDirection="column" borderStyle="round" borderColor={c} paddingX={1}>
         <Box flexDirection="row" justifyContent="space-between" gap={1}>
           <Box flexDirection="row" gap={1} flexShrink={1}>
-            <Text color={c}>{glyphOf(a.status)}</Text>
+            <Text color={textOfStatus(a.status)}>{glyphOf(a.status)}</Text>
             <Text weight="semibold" wrap="truncate-end">
               {a.description || a.type}
             </Text>
@@ -1008,7 +1016,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
           {meta}
         </Text>
         {mine?.current ? (
-          <Text color={c} wrap="truncate-end">{`▸ ${fmtTool(mine.current)}`}</Text>
+          <Text color={textOfStatus(a.status)} wrap="truncate-end">{`▸ ${fmtTool(mine.current)}`}</Text>
         ) : (
           <Text dimColor wrap="truncate-end">
             {a.status === 'running'
@@ -1055,7 +1063,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between" gap={1}>
           <Box flexDirection="row" gap={1} flexShrink={1}>
-            <Text color={c}>{glyphOf(a.status)}</Text>
+            <Text color={textOfStatus(a.status)}>{glyphOf(a.status)}</Text>
             <Text wrap="truncate-end">{a.description || a.type}</Text>
           </Box>
           <Text dimColor tabular wrap="clip">
@@ -1081,7 +1089,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       {summary}
       {picture(
         kit,
-        swarmSvg(liveNodes(list), {
+        swarmSvg(nodes, {
           width: px,
           height: graphH,
           // Nothing here may change with each tool call: see liveNodes.
@@ -1171,7 +1179,7 @@ function liveText(kit: Kit, d: LiveData): RenderElement {
     <Box flexDirection="column">
       <Text color={MAIN_COLOR}>{`✻ Main${act[MAIN]?.current ? `  ▸ ${fmtTool(act[MAIN]!.current!)}` : ''}`}</Text>
       {rows.map(({ depth, a }) => (
-        <Text color={colorOfStatus(a.status)} dimColor={!isLive(a.status)} wrap="truncate-end">
+        <Text color={textOfStatus(a.status)} dimColor={!isLive(a.status)} wrap="truncate-end">
           {`${'  '.repeat(depth)}${glyphOf(a.status)} ${a.type} · ${clip(a.description, 32)}${
             act[a.id]?.current ? `  ▸ ${fmtTool(act[a.id]!.current!)}` : ''
           }  ${runTime(a, now)}  ${fmtTokens(a.tokenCount)}`}
@@ -1264,7 +1272,7 @@ function indexLine(kit: Kit, status: IndexStatus, now: number, onRefresh: () => 
         : 'No index yet.'
   return (
     <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-      <Text dimColor size="footnote" color={status.state === 'failed' ? colorOfStatus('failed') : undefined}>
+      <Text dimColor size="footnote" color={status.state === 'failed' ? textOfStatus('failed') : undefined}>
         {text}
       </Text>
       {!busy && <Button key="refresh-index" label="Refresh" variant="secondary" onPress={onRefresh} />}
@@ -1579,11 +1587,15 @@ function replayView(
       </Box>
       {kinds.length > 0 && (
         <Box flexDirection="row" gap={2} flexWrap="wrap">
-          <Text color={MAIN_COLOR} size="footnote">
-            ● main
+          <Text dimColor size="footnote">
+            <Text color={MAIN_COLOR}>{'● '}</Text>
+            main
           </Text>
           {kinds.map(([kind, n]) => (
-            <Text color={colorOfAgentKey(kind)} size="footnote">{`${kind === 'chat' ? '■' : '●'} ${kind}${n > 1 ? ` ×${n}` : ''}`}</Text>
+            <Text dimColor size="footnote">
+              <Text color={colorOfAgentKey(kind)}>{kind === 'chat' ? '■ ' : '● '}</Text>
+              {`${kind}${n > 1 ? ` ×${n}` : ''}`}
+            </Text>
           ))}
         </Box>
       )}
@@ -1597,7 +1609,10 @@ function replayView(
           </Text>
           <Box flexDirection="row" gap={2} flexWrap="wrap">
             {ACTION_KINDS.map(kind => (
-              <Text color={kind.color} size="footnote">{`━ ${kind.name}`}</Text>
+              <Text dimColor size="footnote">
+                <Text color={kind.color}>{'━ '}</Text>
+                {kind.name}
+              </Text>
             ))}
           </Box>
         </Box>
@@ -1661,7 +1676,7 @@ function replayView(
             const doing = busy.get(i)
             return (
               <Box flexDirection="row" gap={1}>
-                <Text color={colorOfStatus('running')}>●</Text>
+                <Text color={textOfStatus('running')}>●</Text>
                 <Box width={24} flexShrink={0}>
                   <Text wrap="truncate-end">{a.desc || a.type}</Text>
                 </Box>
@@ -1980,7 +1995,7 @@ export const register: Register = (on, options) => {
     if (wf && id) {
       try {
         const now = await $.clock.now()
-        const said = e.description || `Workflow agent ${wf.agentIndex}`
+        const said = tidy(e.description ?? '') || `Workflow agent ${wf.agentIndex}`
         await update($, workflowAgents, all => [
           // ponytail: one left running by a session that ended mid-run stays
           // running here; give it a staleness bound if that shows up.
@@ -2141,7 +2156,12 @@ export const register: Register = (on, options) => {
     const px = Math.max(260, Math.min(640, Math.round((e.props.bodyColumns ?? 52) * 7.6)))
     const fit: Fit = { rows: e.props.scroll?.bodyRows ?? 0, cols: e.props.bodyColumns ?? 52 }
     const isWidget = e.props.placement === 'widget'
+    // A press here is the person at this session, for ControlCenter to follow.
+    const atHand = () => {
+      if (controlCenter !== undefined) void reportSelection($)
+    }
     const go = (mode: ViewMode) => {
+      atHand()
       void setMode($, mode)
     }
     if (controlCenter !== undefined) void notePaneDrawn($, e.props.placement)
@@ -2233,9 +2253,11 @@ export const register: Register = (on, options) => {
               })
             },
             onFamily: () => {
+              atHand()
               void openReplay($, id, v.from, !pb.isFamily)
             },
             onOpen: other => {
+              atHand()
               void openReplay($, other, v.from)
             },
           },
@@ -2246,6 +2268,7 @@ export const register: Register = (on, options) => {
       const status = await read($, indexStatus)
       const now = await $.clock.now()
       const onOpenFrom = (from: View['from']) => (id: string) => {
+        atHand()
         void openReplay($, id, from)
       }
       const onRefresh = () => {
@@ -2286,6 +2309,7 @@ export const register: Register = (on, options) => {
           },
           onOpen: onOpenFrom('chats'),
           onThisChat: () => {
+            atHand()
             void replayThisChat($)
           },
           onRefresh,
