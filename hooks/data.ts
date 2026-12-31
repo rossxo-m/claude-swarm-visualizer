@@ -291,6 +291,8 @@ export async function loadIndex(
 // Windows often has only `python` or the `py` launcher, and its `python3` may
 // be a stand-in that says to visit the Store.
 const PYTHONS = [['python3'], ['python'], ['py', '-3']]
+// That stand-in, or a Python 2, which has no -I.
+const NOT_THIS_RE = /was not found|unknown option: -I/i
 const MISSING_RE = /ENOENT|not found|no such file|cannot find|not recognized/i
 
 /** Runs a script with the first Python there is; undefined when there is none. */
@@ -298,7 +300,7 @@ async function runPython($: EngineInterface, argv: string[]) {
   for (const python of PYTHONS) {
     try {
       const ran = await $.process.run([...python, ...argv], { timeoutMs: 590_000 })
-      const isMissing = ran.exitCode === 127 || ran.exitCode === 9009 || (ran.exitCode !== 0 && /was not found/.test(ran.stderr))
+      const isMissing = ran.exitCode === 127 || ran.exitCode === 9009 || (ran.exitCode !== 0 && NOT_THIS_RE.test(ran.stderr))
       if (!isMissing) return ran
     } catch (err) {
       if (!(err instanceof Error && MISSING_RE.test(err.message))) throw err

@@ -359,11 +359,13 @@ function noteOutcome(id: string, status: string, at: number): void {
   if (outcomes.size > OUTCOMES_KEEP) outcomes.delete(outcomes.keys().next().value as string)
 }
 
-/** Agents of a chat that ended here (`/clear`): the engine lists them a while longer. */
-const others = new Set<string>()
+/** Agents of a chat that ended here (`/clear`), each with that chat's id: the engine lists them a while longer. */
+const others = new Map<string, string>()
 
 async function refresh($: EngineInterface, now: number) {
-  const list = (await $.agent.list()).filter(a => !others.has(a.id))
+  // Back in that chat, they are its own again.
+  const here = others.size > 0 ? await $.session.id() : ''
+  const list = (await $.agent.list()).filter(a => (others.get(a.id) ?? here) === here)
   const before = new Map((await read($, agents)).map(a => [a.id, a]))
   const listed = list.map(info => {
     const a = toSwarm(info)
@@ -1960,7 +1962,7 @@ export const register: Register = (on, options) => {
     // An index run that a reload cut off reports to nobody: let it be asked for again.
     if (!isIndexing) {
       await update($, indexStatus, s =>
-        s.state === 'running' ? { ...s, state: s.generatedAt === undefined ? ('unknown' as const) : ('ready' as const) } : s,
+        s.state === 'running' || (s.state === 'queued' && !queued) ? { ...s, state: s.generatedAt === undefined ? ('unknown' as const) : ('ready' as const) } : s,
       )
     }
     await refresh($, await $.clock.now())
@@ -1976,7 +1978,7 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       try {
-        for (const a of await $.agent.list()) others.add(a.id)
+        for (const a of await $.agent.list()) if (!others.has(a.id)) others.set(a.id, e.sessionId)
       } catch {
         // They show a while longer.
       }

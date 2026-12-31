@@ -27,13 +27,13 @@ const agent = (id: string, status: string) => ({
   startTime: NOW - 5000,
 })
 
-function engine(on: Stub, agents: object[]) {
+function engine(on: Stub, agents: object[], here = () => 'live-session') {
   on('command.register', () => ({ value: { command: 'swarm' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('agent.list', () => ({ value: agents }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.now', () => ({ value: NOW }))
-  on('session.id', () => ({ value: 'live-session' }))
+  on('session.id', () => ({ value: here() }))
   on('env.get', () => ({ value: '/home/test' }))
   on('fs.exists', () => ({ value: false }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: '{"sessions": 0}', stderr: '' } }))
@@ -59,6 +59,24 @@ test("after /clear the old chat's agents stay out of the new one", async ($, on)
   const ui = await $.ui.mount(PANE as never)
   expect(await appears(ui, { type: 'Text', text: 'Task of new-1' })).toBe(true)
   expect(await ui.find({ type: 'Text', text: 'Task of old-1' })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('back in an earlier chat, its own agents show again', async ($, on) => {
+  let here = 'chat-a'
+  engine(on as Stub, [agent('a-1', 'running')], () => here)
+  const goTo = async (id: string) => {
+    await $.session.end({ reason: 'resume', sessionId: here, resume: {} } as never)
+    here = id
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  }
+  await goTo('chat-b')
+  let ui = await $.ui.mount(PANE as never)
+  expect(await appears(ui, { type: 'Text', text: /^No agents in this chat/ })).toBe(true)
+  await ui.unmount()
+  await goTo('chat-a')
+  ui = await $.ui.mount(PANE as never)
+  expect(await appears(ui, { type: 'Text', text: 'Task of a-1' })).toBe(true)
   await ui.unmount()
 })
 
@@ -90,12 +108,14 @@ test('the indexer runs with whichever Python there is, and never fails without a
 
   expect(await run(() => ok)).toEqual({ isOk: true, sessions: 3 })
   expect(await run(python => (python === 'py' ? ok : store))).toEqual({ isOk: true, sessions: 3 })
+  const two = { exitCode: 2, stdout: '', stderr: 'Unknown option: -I\nusage: python [option] ...' }
+  expect(await run(python => (python === 'python' ? two : python === 'py' ? ok : store))).toEqual({ isOk: true, sessions: 3 })
   const missing = await run(python => {
     if (python !== 'python') throw new Error(`spawn ${python} ENOENT`)
     return ok
   })
   expect(missing).toEqual({ isOk: true, sessions: 3 })
-  expect(tried).toEqual(['python3', 'python3', 'python', 'py', 'python3', 'python'])
+  expect(tried).toEqual(['python3', 'python3', 'python', 'py', 'python3', 'python', 'py', 'python3', 'python'])
   expect(await run(() => store)).toEqual({ isOk: false, note: 'Python 3 was not found' })
 
   // One that ran and failed is not run again under another name.

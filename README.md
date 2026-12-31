@@ -6,7 +6,7 @@ This is an unofficial project. It is not made or endorsed by Anthropic, OpenAI, 
 
 ## What you need
 
-- Claude Code 2.1.332 or later. Older versions leave the pane blank.
+- Claude Code 2.1.332 or later. From 2.1.323 on, Claude Code checks this when it installs the plugin. An older one, or one that loads the plugin from a local folder, may show a blank pane instead.
 - The Claude desktop app for History and replays, which are pictures. In a terminal the pane shows the live agents and the chat list as text.
 - Python 3 for Chats, History, and replays (`python3`, `python`, or `py -3` on your path). Install `zstd` as well to read compressed Codex rollouts.
 
@@ -58,7 +58,7 @@ The `open` setting defaults to `always`. Choose `agents` to wait for the first a
 
 Live view works without an index. **Opening Chats or History automatically queues an index if it is missing or over 20 minutes old.** Replay also runs the indexer.
 
-The indexer reads local records across accounts and projects, including Claude Code transcripts and desktop session records, Codex sessions and local databases, Cursor agent transcripts, and Antigravity conversations. It also reads the desktop app’s `claude_desktop_config.json` for the names of sidebar sections and pinned chats, and Cursor’s `cli-config.json` for the model name. It changes none of these, though SQLite may leave empty `-shm` and `-wal` files beside a database it opens. Transcripts in a folder set by `CLAUDE_CONFIG_DIR` are read too, and the folder is remembered. To build or refresh the local index manually, run this from the clone.
+The indexer reads local records across accounts and projects, including Claude Code transcripts and desktop session records, Codex sessions and local databases, Cursor agent transcripts, and Antigravity conversations. It also reads the desktop app’s `claude_desktop_config.json` for the names of sidebar sections and pinned chats, and Cursor’s `cli-config.json` for the model name. It changes none of these, though SQLite may leave its own `-shm` and `-wal` files beside a database it opens. Transcripts in a folder set by `CLAUDE_CONFIG_DIR` are read too, and the folder is remembered. To build or refresh the local index manually, run this from the clone.
 
 ```sh
 python3 -I scripts/index_history.py --local-only

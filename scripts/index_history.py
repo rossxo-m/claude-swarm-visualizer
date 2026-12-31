@@ -73,7 +73,7 @@ the copies from remotes are left alone. Only files this script wrote, inside
 the output folder and not through a link, are ever removed.
 
 Standard library only, and runs on macOS, Linux and Windows. No source is
-changed; SQLite may leave its own empty -shm and -wal files beside a database it
+changed; SQLite may leave its own -shm and -wal files beside a database it
 opens to read. Nothing is sent anywhere except the ssh runs named above.
 """
 import calendar
