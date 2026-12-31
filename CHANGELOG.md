@@ -36,6 +36,18 @@ What the pane says about how agents ended.
   pulled from others. A pull has size limits, takes only the files it asked for,
   goes on where the last one stopped, and Chats says how many are to come.
 - A pasted page in a Cursor message no longer holds up the run.
+- Pictures stay within what the app can draw, however many agents, folders or
+  years they hold, and a picture that would not no longer takes the pane's
+  buttons with it. The calendar covers the newest five years.
+- History opens faster with many folders: placing them does a small part of the
+  work it did, for the same map. The live map is quicker with large workflows.
+- Colour codes and other control characters in a title no longer blank Chats.
+  Names are cut by the room they take, between whole characters.
+- Folder names beside a disc no longer run across it. In the light theme,
+  coloured words are dark enough to read. With Reduce Motion on, the history map
+  holds its final framing.
+- With the ControlCenter option on, a session reports itself when a person
+  prompts, presses a tab or opens a replay in it, not when its pane is redrawn.
 - Index VERSION 17: every machine reindexes once, as after 0.5.1. Going from
   0.5.0 straight to this version costs one reindex, not two.
 

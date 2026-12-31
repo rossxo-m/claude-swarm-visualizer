@@ -154,7 +154,7 @@ MENTION_RE = re.compile(r'@"[^"]*"|@\S+|\[Image[^\]]*\]|<[^>]{1,80}>')
 def clean_title(text):
     """A first prompt as a title: file mentions and markup dropped."""
     # URLs first: dropping '@host' would leave the user info before it.
-    text = ' '.join(MENTION_RE.sub(' ', strip_urls(text or '')).split())
+    text = ' '.join(MENTION_RE.sub(' ', strip_urls(tidy(text or ''))).split())
     return text if len(text) >= 3 else ''
 
 
@@ -211,18 +211,32 @@ def strip_urls(text):
 
 def clean_url(url):
     """A value known to be a URL; one written without its scheme is cleaned too."""
+    url = tidy(url)
     return strip_urls(url) if '://' in url else url_rest(url.strip())
 
 
+# A terminal's colour codes and window titles, whole; then what no text may
+# hold for the pane to draw it: control characters, halves of a character, and
+# the two that are none.
+ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?')
+CONTROL_RE = re.compile(r'[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\ufffe\uffff\ud800-\udfff]')
+
+
+def tidy(text):
+    """Text the pane can draw. Its own `tidy` (hooks/format.ts) is the same rule;
+    the control characters that break a line are left for `split`."""
+    return CONTROL_RE.sub('', ESCAPE_RE.sub('', text))
+
+
 def clip(text, n):
-    """Text cut to fit, on one line, its URLs stripped. Every title, prompt and
-    label the index keeps passes through here; strip before any other cut."""
-    text = ' '.join(strip_urls(str(text)).split())
+    """Text cut to fit, on one line, tidied and its URLs stripped. Every title,
+    prompt and label the index keeps passes through here; both before any cut."""
+    text = ' '.join(strip_urls(tidy(str(text))).split())
     return text if len(text) <= n else text[: n - 1] + '\u2026'
 
 
 def base_name(path):
-    path = strip_urls(str(path)).replace('\\', '/').rstrip('/')
+    path = strip_urls(tidy(str(path))).replace('\\', '/').rstrip('/')
     if path.startswith('file://'):
         path = path[7:]
     return path.rsplit('/', 1)[-1] or path
@@ -675,7 +689,7 @@ def checked_row(row):
     they should be; None when it has no usable id or time."""
     if not isinstance(row, dict) or not all(ROW_KINDS[k](row.get(k)) for k in ('id', 'start', 'end')):
         return None
-    good = {k: v for k, v in row.items() if k in ROW_KINDS and ROW_KINDS[k](v)}
+    good = {k: tidy(v) if isinstance(v, str) else v for k, v in row.items() if k in ROW_KINDS and ROW_KINDS[k](v)}
     for key, blank in ROW_BLANKS:
         good.setdefault(key, blank)
     good.setdefault('kinds', {})
@@ -1110,7 +1124,7 @@ def desktop_record(meta):
         return 0
     spawned = meta.get('spawnedFrom')
     spawned = spawned if isinstance(spawned, dict) else {}
-    title = strip_urls(meta['title']) if isinstance(meta.get('title'), str) else ''
+    title = strip_urls(tidy(meta['title'])) if isinstance(meta.get('title'), str) else ''
     rec = {
         'local': local_id,
         'sid': sid,
@@ -1641,7 +1655,7 @@ def finish_replay(sid, title, cwd, folder, order, index, events, prompts, sends,
             'parent': index.get(a.parent, 0) if a is not main else -1,
             'type': clip(a.type or ('main' if a is main else 'agent'), 32),
             'desc': clip(a.desc or ('Main conversation' if a is main else ''), 70),
-            'model': a.model,
+            'model': clip(a.model, 80) if a.model else a.model,
             **({'effort': a.effort} if a.effort not in (None, '') else {}),
             'start': a.start - start,
             'end': a.end - start,
@@ -1666,7 +1680,7 @@ def finish_replay(sid, title, cwd, folder, order, index, events, prompts, sends,
     }
     kinds = {}
     for a in order[1:]:
-        kinds[a.type] = kinds.get(a.type, 0) + 1
+        kinds[clip(a.type, 32)] = kinds.get(clip(a.type, 32), 0) + 1
     summary = {
         'id': sid,
         'title': replay['title'],
@@ -1677,7 +1691,7 @@ def finish_replay(sid, title, cwd, folder, order, index, events, prompts, sends,
         'tools': sum(a.tools for a in order),
         'out': sum(a.out for a in order),
         'kinds': kinds,
-        'models': sorted({a.model for a in order if a.model})[:6],
+        'models': sorted({clip(a.model, 80) for a in order if a.model})[:6],
         'act': [[d, v[0], v[1]] for d, v in sorted(per_day.items())],
         'tool': tool,
         'account': account,

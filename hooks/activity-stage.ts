@@ -9,15 +9,13 @@
 
 import { isHomeFolder } from './data'
 import type { HistoryModel } from './data'
-import { clip, esc } from './format'
+import { clip, columns, esc } from './format'
 import { MAIN_COLOR, OTHER_COLOR, PALETTE, SKIN, SPARK_CSS, panelSvg } from './graph'
 import { PAD } from './places'
 import { historyUntil } from './stage'
 
 const INK = '#7b818c'
 const FONT = 'font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif"'
-/** The engine takes at most 131072 characters; stay clear of it. */
-export const MAX_ACTIVITY_SOURCE = 126_000
 /** Folders with a band of their own; the rest share the grey one. */
 export const TOP_FOLDERS = 6
 /** Weekday labels down the calendar's left edge, GitHub style. */
@@ -246,7 +244,7 @@ export function activityStage(o: ActivityStageOptions): ActivityStage {
     let placed: { x: number; y: number; size: number } | undefined
     for (const j of spots.slice(0, 12)) {
       const size = clamp(thick(j) * 0.6, 9, 12)
-      const half = Math.min(18, band.name.length) * size * 0.29 + 2
+      const half = Math.min(18, columns(band.name)) * size * 0.29 + 2
       const x = clamp(xs[j]!, left + half, right - half)
       const y = (edges[b]![j]! + edges[b + 1]![j]!) / 2
       if (boxes.some(q => Math.abs(q.x - x) < q.half + half && Math.abs(q.y - y) < (q.h + size) / 2)) continue
@@ -259,7 +257,7 @@ export function activityStage(o: ActivityStageOptions): ActivityStage {
     if (!placed) {
       const j = spots[0]!
       const size = clamp(thick(j) * 0.6, 9, 12)
-      const half = Math.min(18, band.name.length) * size * 0.29 + 2
+      const half = Math.min(18, columns(band.name)) * size * 0.29 + 2
       placed = { x: clamp(xs[j]!, left + half, right - half), y: (edges[b]![j]! + edges[b + 1]![j]!) / 2, size }
     }
     labels.push(

@@ -28,8 +28,6 @@ export type BridgeEngine = {
 
 /** The same session is not written again sooner than this. */
 const REPEAT_MS = 20_000
-/** A pane undrawn this long, then drawn, has come back into view. */
-const BACK_AFTER_MS = 4_000
 
 const ID_RE = /^[A-Za-z0-9_-]{1,200}$/
 const LOOPBACK_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i
@@ -61,13 +59,11 @@ export function sidebarUrl(base: string | undefined, sessionId?: string): string
 }
 
 let home: string | undefined
-let shownAt = 0
 let shownSeat = ''
 
 /** For tests: a reload starts these over, and so must a test. */
 export function resetBridge(): void {
   home = undefined
-  shownAt = 0
   shownSeat = ''
 }
 
@@ -110,15 +106,13 @@ export async function reportSelection($: BridgeEngine, isForced = false): Promis
 }
 
 /**
- * Called as the pane is drawn. A pane drawn again after it sat undrawn, or
- * taken out of its minimized form, has come back into view: that is the
- * person switching to this session.
+ * Called as the pane is drawn. One taken out of its minimized form is the
+ * person at this session. Being drawn is not: a pane nobody looks at is
+ * redrawn too, every so often.
  */
 export async function notePaneDrawn($: BridgeEngine, seat: string): Promise<boolean> {
   try {
-    const now = await $.clock.now()
-    const isBack = seat !== 'widget' && (shownSeat === 'widget' || now - shownAt > BACK_AFTER_MS)
-    shownAt = now
+    const isBack = seat !== 'widget' && shownSeat === 'widget'
     shownSeat = seat
     return isBack ? await reportSelection($) : false
   } catch {
