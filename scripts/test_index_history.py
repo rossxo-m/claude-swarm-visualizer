@@ -1983,8 +1983,10 @@ def sparse_member(name, size):
         call = self.said([{**self.CALL[0], 'name': 'StructuredOutput'}])
         bad = {**self.BACK, 'message': {'role': 'user', 'content': [
             {'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'does not match', 'is_error': True}]}}
-        self.assertEqual(self.ended({'refused': [call, bad], 'again': [call, bad, call, self.BACK]}),
-                         {'refused': 'unknown', 'again': 'completed'})
+        long = json.loads(json.dumps(bad).replace('does not match', 'x' * 70000))
+        self.assertEqual(self.ended({'refused': [call, bad], 'again': [call, bad, call, self.BACK],
+                                     'at length': [call, long], 'cut off': [call]}),
+                         {'refused': 'unknown', 'again': 'completed', 'at length': 'unknown', 'cut off': 'unknown'})
 
     def test_a_row_the_harness_filled_in_is_not_an_answer(self):
         filler = self.said([{'type': 'text', 'text': 'No response requested.'}],
@@ -2005,13 +2007,16 @@ def sparse_member(name, size):
         long = 'x' * 70000
         told = self.notice([('task-id', 'queued')], 'failed', tail=long)['message']['content']
         self.assertEqual(self.ended(
-            {name: [self.said(self.CALL), self.BACK] for name in ('turn', 'queued', 'sync')},
+            {name: [self.said(self.CALL), self.BACK] for name in ('turn', 'queued', 'sync', 'old', 'blocks')},
             self.notice([('task-id', 'turn')], 'killed', tail=long),
+            self.notice([('task-id', 'old')], 'failed', tail=long, origin=None),
+            self.notice([('task-id', 'blocks')], 'failed', origin=None, message={'role': 'user', 'content': [
+                {'type': 'text', 'text': self.notice([('task-id', 'blocks')], 'failed')['message']['content']}]}),
             {'type': 'attachment', 'timestamp': '2026-12-01T10:02:00.000Z', 'attachment': {
                 'type': 'queued_command', 'origin': {'kind': 'task-notification'}, 'prompt': told}},
             {**self.BACK, 'timestamp': '2026-12-01T10:02:00.000Z',
              'toolUseResult': {'content': long, 'agentId': 'sync', 'status': 'completed'}},
-        ), {'turn': 'killed', 'queued': 'failed', 'sync': 'completed'})
+        ), {'turn': 'killed', 'queued': 'failed', 'sync': 'completed', 'old': 'failed', 'blocks': 'failed'})
 
     def test_odd_values_in_a_journal_or_a_text_block_stop_nothing(self):
         odd = {'type': 'user', 'timestamp': '2026-12-01T10:02:00.000Z', 'origin': {'kind': 'task-notification'},

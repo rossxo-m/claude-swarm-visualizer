@@ -6,7 +6,8 @@ What the pane says about how agents ended.
 
 - A replay says how each Claude agent ended: Done, Failed or Stopped, read from
   what the chat that started it was told, its workflow's journal, or its own
-  last row. With no word of it the replay says Unknown, never Done. Older
+  last row. An answer handed over through a call counts once the call came back
+  without an error. With no word of it the replay says Unknown, never Done. Older
   transcripts give no reason with an answer: there, a last row that is an
   answer counts as Done. A crowd's
   groups count failed and stopped agents apart from those done.
