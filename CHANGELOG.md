@@ -27,6 +27,8 @@ What the pane says about how agents ended.
   index, the cache or `config.json` costs that value or row, not the whole run.
   A chat that can no longer be read stays in the list as it was. Chats says
   what could not be read.
+- Losing `cache.json` no longer makes a folder that is not read this time pass
+  for a deleted one.
 - A chat made with `/branch` counts only its own work and is tied to the chat it
   came from. (One made with `--fork-session` carries no mark of it, and still
   counts what it copied.)
@@ -34,7 +36,9 @@ What the pane says about how agents ended.
 - `CLAUDE_CONFIG_DIR` is read, and its folder remembered.
 - A run for another machine, or with `--local-only`, keeps the chats this one
   pulled from others. A pull has size limits, takes only the files it asked for,
-  goes on where the last one stopped, and Chats says how many are to come.
+  goes on where the last one stopped, and Chats says how many are to come and
+  which are too big to. A machine lists only its own chats, and cannot stand in
+  for one that is here.
 - A pasted page in a Cursor message no longer holds up the run.
 - Index VERSION 17: every machine reindexes once, as after 0.5.1. Going from
   0.5.0 straight to this version costs one reindex, not two.
