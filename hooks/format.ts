@@ -47,15 +47,17 @@ export const stripUrls = (s: string): string =>
 // A terminal's colour codes and window titles, whole.
 const ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g
 // What no text may hold for the host to draw it: control characters, halves of
-// a character, and the two that are none.
-const CONTROL_RE = /[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\ufffe\uffff]|\p{Cs}/gu
+// a character, and the two that are none. Those two become a control character
+// first: beside one, some engines miss half a character.
+const NONE_RE = /[\ufffe\uffff]/g
+const CONTROL_RE = /[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]|\p{Cs}/gu
 // Whether any of that may be there: most text has none.
 const ODD_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]/
 const BREAK_RE = /[\x0b\x0c\x1c-\x1f\x85]/g
 
 /** Text the host can draw. The same rule as `tidy` in scripts/index_history.py. */
 export const tidy = (s: string): string =>
-  ODD_RE.test(s) ? s.replace(ESCAPE_RE, '').replace(BREAK_RE, ' ').replace(CONTROL_RE, '') : s
+  ODD_RE.test(s) ? s.replace(ESCAPE_RE, '').replace(BREAK_RE, ' ').replace(NONE_RE, '\0').replace(CONTROL_RE, '') : s
 
 /** A stored file's text as JSON, its strings tidied where one needs it. */
 export const parseTidy = (text: string): unknown =>

@@ -2330,6 +2330,7 @@ export const register: Register = (on, options) => {
           },
           onOpen: onOpenFrom('chats'),
           onThisChat: () => {
+            atHand()
             void replayThisChat($)
           },
           onRefresh,

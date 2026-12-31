@@ -998,14 +998,17 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number, most =
       return
     }
     css.push(`.f${i}{--c:${folder.color};--t:${onLight(folder.color)}}`)
-    const look = m.by !== 'section' ? '' : folder.isSection ? ' sx' : ' fo'
-    const parts: string[] = [`<g class="f${i}${look}" transform="translate(${f(folder.x, 1)} ${f(folder.y, 1)})">`]
+    // By section, what is in none steps back: its disc and dots, not its name.
+    const isFaded = m.by === 'section' && !folder.isSection
+    const look = m.by === 'section' && folder.isSection ? ' sx' : ''
+    const parts: string[] = [`<g class="f${i}${look}" transform="translate(${f(folder.x, 1)} ${f(folder.y, 1)})">${isFaded ? '<g class="fo">' : ''}`]
+    let named = ''
     const now = arrived === 0 ? 0 : m.dot[folder.rows[arrived - 1]!]!.grow
     const name = esc(clip(folder.name, nameRoom(folder)))
     if (coming === 0) {
       parts.push(`<circle class="o" r="${f(now)}"${isHomeFolder(folder.name) ? ' stroke-dasharray="0.6 0.45"' : ''}/>`)
       const spot = hasName[i]
-      if (spot) parts.push(`<g transform="translate(${rimOf(spot, now)})">${label(name, spot)}</g>`)
+      if (spot) named = `<g transform="translate(${rimOf(spot, now)})">${label(name, spot)}</g>`
     } else {
       // The disc grows with each chat that lands; a few of them are enough
       // for keyframes, the growth between is eased by the browser.
@@ -1035,7 +1038,7 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number, most =
         css.push(
           `.y${i}{transform:translate${axis}(${f(sign * from)}px);animation:${enter}y${i} ${f(span)}s linear forwards}@keyframes y${i}{${rise.join('')}}`,
         )
-        parts.push(`<g class="gw y${i}">${label(name, spot)}</g>`)
+        named = `<g class="gw y${i}">${label(name, spot)}</g>`
       }
     }
     // The oldest chats of a crowded folder sit in a shaded core: they spiral
@@ -1090,7 +1093,7 @@ function drawHistory(o: HistoryStageOptions, detail: 1 | 2, keep: number, most =
           : `<circle class="c${tone}" style="--b:${sec(m.at[row]!)}" cx="${f(dot.x, 1)}" cy="${f(dot.y, 1)}" r="${f(dot.r)}"/>`,
       )
     }
-    parts.push('</g>')
+    parts.push(isFaded ? '</g>' : '', named, '</g>')
     out.push(parts.join(''))
   })
 

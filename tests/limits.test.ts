@@ -12,6 +12,7 @@ import { historyStage, replayStageHeight, replayStageSvg } from '../hooks/stage'
 /** The engine refuses a longer picture, and drops the pane with it. */
 const ENGINE_LIMIT = 131_072
 const DAY = 20_775
+const NOW = (DAY + 0.5) * 86_400_000
 
 const chat = (i: number, project: string, day: number): SessionRow => ({
   id: `r${i}`,
@@ -85,7 +86,7 @@ test('thousands of agents at once still make one picture the engine takes', asyn
 test('a chat with a wrong date does not stretch the calendar past what can be drawn', async () => {
   const recent = Array.from({ length: 50 }, (_, i) => chat(i + 1, `p${i % 5}`, DAY - i))
   for (const wrong of [0, 13_000, DAY + 40_000]) {
-    const m = buildHistory([chat(0, 'odd', wrong), ...recent])!
+    const m = buildHistory([chat(0, 'odd', wrong), ...recent], 'folder', NOW)!
     expect(m.days.length <= MAX_DAYS).toBe(true)
     // The newest real day is there, and the odd chat still counts.
     const isShown = (day: number) => m.days[day - m.firstDay]?.sessions.length === 1
@@ -96,6 +97,13 @@ test('a chat with a wrong date does not stretch the calendar past what can be dr
       expect(activityStage({ width: 560, m, day, isPlaying, rate: 4 }).svg.length).toBeLessThan(ENGINE_LIMIT)
     }
   }
+  // However few the newest chats are, and however long the gap before them.
+  const last = (days: number[]) => {
+    const m = buildHistory(days.map((day, i) => chat(i, 'p', day)), 'folder', NOW)!
+    return m.firstDay + m.days.length - 1
+  }
+  expect(last([0, 1, DAY])).toBe(DAY)
+  expect(last([0, ...Array.from({ length: 60 }, (_, i) => DAY - 1100 - i), ...Array.from({ length: 40 }, (_, i) => DAY - i)])).toBe(DAY)
   // Twenty years without a gap keep the newest five.
   const long = buildHistory(Array.from({ length: 7300 }, (_, i) => chat(i, 'p', DAY - i)))!
   expect(long.firstDay + long.days.length - 1).toBe(DAY)
@@ -109,6 +117,18 @@ test('more folders than fit are drawn as plain discs', async () => {
   for (const isPlaying of [false, true]) {
     const pic = historyStage({ width: 560, height: 470, m, day: isPlaying ? 150 : 300, isPlaying, rate: 4, dayLabel: () => 'Mon, Nov 1' })
     expect(pic.svg.length).toBeLessThan(ENGINE_LIMIT)
+  }
+})
+
+test('by section, a folder in none steps back, but not its name', async () => {
+  const rows = Array.from({ length: 40 }, (_, i) => ({ ...chat(i, i % 2 ? 'loose' : 'kept', DAY - i), ...(i % 2 ? {} : { section: 'Work' }) }))
+  const m = buildHistory(rows as SessionRow[], 'section')!
+  for (const isPlaying of [false, true]) {
+    const { svg } = historyStage({ width: 560, height: 470, m, day: isPlaying ? 20 : 40, isPlaying, rate: 4, dayLabel: () => 'Mon, Nov 1' })
+    const faded = /<g class="fo">(.*?)<\/g>/.exec(svg)?.[1] ?? ''
+    expect(faded.includes('class="o')).toBe(true)
+    expect(faded.includes('<text')).toBe(false)
+    expect(svg.includes('>loose<')).toBe(true)
   }
 })
 
@@ -139,6 +159,8 @@ const ODD: [string, string][] = [
   ['half \ud83d here', 'half  here'],
   ['whole \u{1f600} here', 'whole \u{1f600} here'],
   ['none \ufffe\uffff', 'none '],
+  ['a\ud83d\ufffeb', 'ab'],
+  ['a\ud83d\ufffe\ude00b', 'ab'],
   ['https://\x1b[1mu:pw@h.io/x?k=1', 'https://h.io/x'],
 ]
 
