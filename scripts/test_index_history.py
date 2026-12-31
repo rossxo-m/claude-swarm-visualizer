@@ -801,7 +801,7 @@ class CredentialsTest(HomeCase):
         for raw, want in [('\x1b[31mRed\x1b[0m title', 'Red title'), ('\x1b]0;window\x07Title', 'Title'),
                           ('\x1b]8;;https://h.io/x\x1b\\link\x1b]8;;\x1b\\', 'link'), ('a\x00b\x08c\x7fd\x9be', 'abcde'),
                           ('half \ud83d here', 'half here'), ('whole \U0001f600 here', 'whole \U0001f600 here'),
-                          ('none \ufffe\uffff', 'none'), ('https://\x1b[1mu:pw@h.io/x?k=1', 'https://h.io/x')]:
+                          ('none \ufffe\uffff', 'none'), ('a\ud83d\ufffeb', 'ab'), ('a\ud83d\ufffe\ude00b', 'ab'), ('https://\x1b[1mu:pw@h.io/x?k=1', 'https://h.io/x')]:
             self.assertEqual(ih.clip(raw, 99), want)
         self.claude(A, prompt='\x1b[1mBold\x1b[0m ask \x07now', inp={'description': '\x1b[2mdim\x1b[0m'})
         self.write('.claude/projects/p/%s/subagents/agent-x.jsonl' % A, OutcomeTest.TASK, OutcomeTest.said(OutcomeTest.ANSWER))

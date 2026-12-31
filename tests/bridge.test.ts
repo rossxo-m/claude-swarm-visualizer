@@ -238,6 +238,8 @@ test('an opted-in bridge reports the foreground session', { options: { controlCe
   expect(written.length).toBe(2)
   await ui.press({ key: 'tab-chats' })
   expect(await settles(written, 3)).toBe(true)
+  await ui.press({ key: 'replay-this' })
+  expect(await settles(written, 4)).toBe(true)
   const link = (await ui.find({ type: 'Link' })) as { props: { href?: string; label?: string } } | undefined
   expect(link?.props.label).toBe('Open in ControlCenter')
   expect(link?.props.href).toBe(`http://localhost:3200/swarm?session=${ID}`)

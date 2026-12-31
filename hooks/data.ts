@@ -683,19 +683,20 @@ export const dotRadius = (agents: number): number =>
 export const MAX_DAYS = 1830
 
 /**
- * The first and last day to show of a history longer than that: its newest
- * five years. A few last days years after all others are a wrong clock, and
- * left out. A chat dated outside the span stands on its first or last day.
+ * The first and last day to show of a history longer than that: the five years
+ * up to its newest day. A day still to come is a wrong clock's (tomorrow may be
+ * another time zone's), and only counts when there is no other. A chat dated
+ * outside the span stands on its first or last day.
  */
-function spanOf(rows: readonly SessionRow[]): [number, number] {
-  const days = rows.flatMap(r => (r.act ?? []).map(a => a[0])).sort((a, b) => a - b)
-  let end = days.length - 1
-  for (let k = end; k > days.length / 2; k--) if (days[k]! - days[k - 1]! > 730) end = k - 1
-  const last = days[end]!
-  return [Math.max(days[0]!, last - MAX_DAYS + 1), last]
+function spanOf(rows: readonly SessionRow[], first: number, last: number, now: number): [number, number] {
+  const today = dayOf(now) + 1
+  let newest = Number.NEGATIVE_INFINITY
+  for (const r of rows) for (const a of r.act ?? []) if (a[0] <= today) newest = Math.max(newest, a[0])
+  const end = Number.isFinite(newest) ? newest : last
+  return [Math.max(first, end - MAX_DAYS + 1), end]
 }
 
-export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): HistoryModel | undefined {
+export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder', now = Date.now()): HistoryModel | undefined {
   if (historyModel && historyModel.rows === rows && historyModel.by === by) return historyModel
   let first = Number.POSITIVE_INFINITY
   let last = Number.NEGATIVE_INFINITY
@@ -706,7 +707,7 @@ export function buildHistory(rows: SessionRow[], by: HistoryGroup = 'folder'): H
     }
   }
   if (!Number.isFinite(first)) return undefined
-  if (last - first >= MAX_DAYS) [first, last] = spanOf(rows)
+  if (last - first >= MAX_DAYS) [first, last] = spanOf(rows, first, last, now)
   const count = last - first + 1
 
   // When each chat arrived: its local day, and how far into that day.
