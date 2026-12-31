@@ -66,7 +66,7 @@ const STATUS_GLYPH: Record<string, string> = {
 export const glyphOf = (status: string | undefined): string => STATUS_GLYPH[status ?? ''] ?? '?'
 
 /** How many agents are in each state, every one of them in exactly one. */
-export type Tally = { running: number; waiting: number; idle: number; failed: number; stopped: number; done: number; unknown: number }
+export type Tally = { running: number; waiting: number; idle: number; failed: number; stopped: number; done: number; ended: number; unknown: number }
 
 const TALLIED: Record<string, keyof Tally> = {
   running: 'running',
@@ -79,12 +79,12 @@ const TALLIED: Record<string, keyof Tally> = {
   interrupted: 'stopped',
   completed: 'done',
   closed: 'done',
-  ended: 'done',
+  ended: 'ended',
 }
 
 /** The one count every sentence and picture about a set of agents uses. */
 export function tallyOf(list: Iterable<{ status?: string }>): Tally {
-  const n: Tally = { running: 0, waiting: 0, idle: 0, failed: 0, stopped: 0, done: 0, unknown: 0 }
+  const n: Tally = { running: 0, waiting: 0, idle: 0, failed: 0, stopped: 0, done: 0, ended: 0, unknown: 0 }
   for (const a of list) n[TALLIED[a.status ?? ''] ?? 'unknown']++
   return n
 }

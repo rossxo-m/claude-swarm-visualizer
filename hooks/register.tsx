@@ -347,6 +347,7 @@ const endedAs = (e: { isAborted?: boolean; reason?: string }): string =>
  */
 const outcomes = new Map<string, { status: string; at: number }>()
 const OUTCOMES_KEEP = 500
+const OUTCOME_STALE_MS = 5000
 
 function noteOutcome(id: string, status: string, at: number): void {
   outcomes.delete(id)
@@ -362,6 +363,9 @@ async function refresh($: EngineInterface, now: number) {
     if (!isLive(a.status) && a.status !== 'idle') {
       // Its run time stops at the moment it was first seen finished.
       a.endedAt = before.get(a.id)?.endedAt ?? outcomes.get(a.id)?.at ?? now
+    } else if (isLive(a.status) && now - (outcomes.get(a.id)?.at ?? now) > OUTCOME_STALE_MS) {
+      // Still at work well after a turn ended: that ending was not its last.
+      outcomes.delete(a.id)
     }
     return a
   })
@@ -954,7 +958,7 @@ function liveView(kit: Kit, d: LiveData, onClear: () => void): RenderElement {
       <Box flexDirection="row" gap={2} flexWrap="wrap">
         <Text weight="semibold">{plural(list.length, 'agent')}</Text>
         <Text color={tally.running > 0 ? colorOfStatus('running') : undefined} dimColor={tally.running === 0}>
-          {`${tally.running} active`}
+          {`${tally.running} running`}
         </Text>
         {tally.waiting > 0 && <Text color={colorOfStatus('waiting')}>{`${tally.waiting} waiting`}</Text>}
         {tally.idle > 0 && <Text dimColor>{`${tally.idle} idle`}</Text>}

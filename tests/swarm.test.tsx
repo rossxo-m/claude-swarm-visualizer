@@ -217,7 +217,7 @@ test('the live view counts agents and keeps finished ones apart', async ($, on) 
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await appears(ui, { type: 'Text', text: /^2 agents$/ })).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /active$/ }))?.text).toBe('1 active')
+  expect((await ui.find({ type: 'Text', text: /running$/ }))?.text).toBe('1 running')
   expect((await ui.find({ type: 'Text', text: /done$/ }))?.text).toBe('1 done')
   expect(await appears(ui, { type: 'Text', text: /^Audit auth module$/ })).toBe(true)
   expect(await appears(ui, { type: 'Text', text: /^Map routes$/ })).toBe(true)
@@ -260,7 +260,7 @@ test("a workflow's agents join the live view, though no list names them", async 
   const map = (await ui.find({ type: 'Svg' })) as { props?: { source?: string } } | undefined
   expect(map?.props?.source?.includes('>m2-batch2-verify 0/1<')).toBe(true)
   expect(await appears(ui, { type: 'Text', text: /^Review the diff$/ })).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /active$/ }))?.text).toBe('2 active')
+  expect((await ui.find({ type: 'Text', text: /running$/ }))?.text).toBe('2 running')
 
   // Its one turn ends: it is done, and the listed agent still runs.
   await ($ as any).turn.complete({
@@ -269,10 +269,10 @@ test("a workflow's agents join the live view, though no list names them", async 
     isAborted: false,
     turnId: 't1',
     agentId: 'wf-agent-1',
-    reason: 'end_turn',
+    reason: 'answer',
   })
   expect(await appears(ui, { type: 'Text', text: /^1 done$/ })).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /active$/ }))?.text).toBe('1 active')
+  expect((await ui.find({ type: 'Text', text: /running$/ }))?.text).toBe('1 running')
   await ui.unmount()
 })
 
@@ -299,7 +299,7 @@ test('an agent the engine has dropped from its list stays on the pane, as it end
   // The engine forgets them all: the finished one, and the running ones as they end.
   const ends = (agentId: string, reason: string) =>
     ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: agentId, agentId, reason })
-  await ends('a1', 'end_turn')
+  await ends('a1', 'answer')
   await ends('a3', 'error')
   list.splice(0, list.length)
   // Any refresh will do; a workflow's spawn asks for one.
@@ -320,7 +320,26 @@ test('an agent the engine has dropped from its list stays on the pane, as it end
   expect(await appears(ui, { type: 'Text', text: /^1 failed$/ })).toBe(true)
   // Its end was never seen: it does not pass for done.
   expect(await appears(ui, { type: 'Text', text: /^1 unknown$/ })).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /active$/ }))?.text).toBe('1 active')
+  expect((await ui.find({ type: 'Text', text: /running$/ }))?.text).toBe('1 running')
+  await ui.unmount()
+})
+
+test('an agent sent back to work after a turn ended is not given that ending when it is dropped', async ($, on) => {
+  const list: AgentInfo[] = [RUNNING]
+  let now = NOW
+  engine(on as Stub, list, { now: () => now })
+  ;(on as Stub)('turn.complete', () => ({ text: '' }))
+  const refreshed = () => $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await refreshed()
+  await ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't', agentId: 'a1', reason: 'answer' })
+  // A minute on it is at work again, and then gone, its second end unseen.
+  now += 60_000
+  await refreshed()
+  list.splice(0, 1)
+  await refreshed()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await appears(ui, { type: 'Text', text: /^1 unknown$/ })).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /done$/ }))?.text).toBe('0 done')
   await ui.unmount()
 })
 
@@ -330,7 +349,7 @@ test('a workflow agent whose turn ends in an error has failed; one stopped was s
   ;(on as Stub)('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: `wf-end-${++n}` }))
   ;(on as Stub)('turn.complete', () => ({ text: '' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  for (const [reason, isAborted] of [['error', false], ['refusal', false], ['aborted', true], ['end_turn', false]] as const) {
+  for (const [reason, isAborted] of [['error', false], ['refusal', false], ['aborted', true], ['answer', false]] as const) {
     await $.agent.spawn({
       prompt: 'x', description: `one:${reason}`, subagentType: 'general-purpose', tool_use_id: `toolu_${reason}`, fork: false,
       workflow: { runId: 'wf_ends', agentIndex: n },
@@ -357,7 +376,7 @@ test('minimised or whole, the pane counts each agent as what it is', async ($, o
   expect(await appears(ui, { type: 'Text', text: /^6 agents$/ })).toBe(true)
   const map = (await ui.find({ type: 'Svg' })) as { props?: { alt?: string } } | undefined
   expect(map?.props?.alt?.endsWith(`6 agents, ${words}`)).toBe(true)
-  for (const part of ['1 active', '1 waiting', '1 idle', '1 done', '1 failed', '1 stopped']) {
+  for (const part of ['1 running', '1 waiting', '1 idle', '1 done', '1 failed', '1 stopped']) {
     expect(await appears(ui, { type: 'Text', text: new RegExp(`^${part}$`) })).toBe(true)
   }
   await ui.unmount()
@@ -371,7 +390,7 @@ test('a finished agent keeps the time it ran, however long after its last tool c
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await $.tool.call({ tool: 'Read', file_path: '/x', agentId: 'a1' } as never)
   now = NOW
-  await ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't', agentId: 'a1', reason: 'end_turn' })
+  await ($ as any).turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't', agentId: 'a1', reason: 'answer' })
   list[0] = { ...list[0]!, status: 'completed' }
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })

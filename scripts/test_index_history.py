@@ -1552,6 +1552,47 @@ class OutcomeTest(HomeCase):
                 {'type': 'result', 'agentId': 'w1', 'result': 'ok'}, {'type': 'failed', 'agentId': 'w2'}],
         ), {'w1': 'completed', 'w2': 'failed', 'w3': 'unknown'})
 
+    def test_an_answer_whose_call_failed_was_not_handed_over(self):
+        call = self.said([{**self.CALL[0], 'name': 'StructuredOutput'}])
+        bad = {**self.BACK, 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'does not match', 'is_error': True}]}}
+        self.assertEqual(self.ended({'refused': [call, bad], 'again': [call, bad, call, self.BACK]}),
+                         {'refused': 'unknown', 'again': 'completed'})
+
+    def test_a_row_the_harness_filled_in_is_not_an_answer(self):
+        filler = self.said([{'type': 'text', 'text': 'No response requested.'}],
+                           message={'model': '<synthetic>', 'stop_reason': 'stop_sequence'})
+        cut = {**self.BACK, 'message': {'role': 'user', 'content': '[Request interrupted by user]'}}
+        self.assertEqual(self.ended({
+            'stopped': [self.said(self.CALL), cut, filler], 'answered': [self.said(self.ANSWER), filler]}),
+            {'stopped': 'killed', 'answered': 'completed'})
+
+    def test_a_notice_from_anyone_else_says_nothing_and_a_persons_is_their_prompt(self):
+        def fake(kind, at):
+            return {**self.notice([('task-id', 'one')], 'failed', at=at), 'origin': {'kind': kind}}
+        self.assertEqual(self.ended({'one': [self.said(self.ANSWER)]}, fake('peer', '10:05:00'), fake('human', '10:06:00')),
+                         {'one': 'completed'})
+        self.assertEqual(len(ih.read_json(os.path.join(self.out, 'replay', A + '.json'))['prompts']), 2)
+
+    def test_a_notice_or_result_in_a_very_long_row_is_read(self):
+        long = 'x' * 70000
+        told = self.notice([('task-id', 'queued')], 'failed', tail=long)['message']['content']
+        self.assertEqual(self.ended(
+            {name: [self.said(self.CALL), self.BACK] for name in ('turn', 'queued', 'sync')},
+            self.notice([('task-id', 'turn')], 'killed', tail=long),
+            {'type': 'attachment', 'timestamp': '2026-12-01T10:02:00.000Z', 'attachment': {
+                'type': 'queued_command', 'origin': {'kind': 'task-notification'}, 'prompt': told}},
+            {**self.BACK, 'timestamp': '2026-12-01T10:02:00.000Z',
+             'toolUseResult': {'content': long, 'agentId': 'sync', 'status': 'completed'}},
+        ), {'turn': 'killed', 'queued': 'failed', 'sync': 'completed'})
+
+    def test_odd_values_in_a_journal_or_a_text_block_stop_nothing(self):
+        odd = {'type': 'user', 'timestamp': '2026-12-01T10:02:00.000Z', 'origin': {'kind': 'task-notification'},
+               'message': {'role': 'user', 'content': [{'type': 'text', 'text': 5}]}}
+        self.assertEqual(self.ended(
+            {'w1': [self.said(self.CALL)]}, odd, sub='subagents/workflows/wf_1',
+            journal=[{'type': ['result'], 'agentId': 'w1'}, {'type': 'failed', 'agentId': 'w1'}]), {'w1': 'failed'})
+
 
 if __name__ == '__main__':
     unittest.main()

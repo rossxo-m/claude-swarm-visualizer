@@ -6,11 +6,14 @@ What the pane says about how agents ended.
 
 - A replay says how each Claude agent ended: Done, Failed or Stopped, read from
   what the chat that started it was told, its workflow's journal, or its own
-  last row. With no word of it the replay says Unknown, never Done. A crowd's
+  last row. With no word of it the replay says Unknown, never Done. Older
+  transcripts give no reason with an answer: there, a last row that is an
+  answer counts as Done. A crowd's
   groups count failed and stopped agents apart from those done.
 - Paused before an agent ends, a replay no longer colours it by how it will end.
 - The live pane, its summary, its minimised form and the picture's description
-  share one count: running, waiting, idle, failed, stopped, done, unknown.
+  share one count: running, waiting, idle, failed, stopped, done, ended
+  (another chat, whose outcome is not known), unknown.
   Failed agents come first under Finished, and in the picture an idle agent no
   longer looks finished.
 - Rows too tight for a status line carry a status mark. A reviewer's mark is an

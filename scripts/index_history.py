@@ -1150,6 +1150,8 @@ def row_says(agent, is_assistant, rec, content):
     if is_assistant:
         used = [b.get('name') for b in blocks if b.get('type') == 'tool_use']
         stop = rec['message'].get('stop_reason')
+        if rec['message'].get('model') == '<synthetic>' and not rec.get('isApiErrorMessage'):
+            return   # the harness filling a turn, not the agent answering
         if rec.get('isApiErrorMessage') or stop == 'refusal':
             agent.last = 'failed'
         elif used:
@@ -1159,8 +1161,11 @@ def row_says(agent, is_assistant, rec, content):
             agent.last = 'completed' if stop in (None, 'end_turn', 'stop_sequence') and any(texts) else 'open'
     elif any(isinstance(x, str) and x.startswith('[Request interrupted by user') for x in texts):
         agent.last = 'killed'
-    elif agent.last != 'answered' or not any(b.get('type') == 'tool_result' for b in blocks):
-        agent.last = 'open'
+    else:
+        # An answer handed over stands once its call came back without an error.
+        back = [b for b in blocks if b.get('type') == 'tool_result']
+        if agent.last != 'answered' or not back or any(b.get('is_error') for b in back):
+            agent.last = 'open'
 
 
 def journal_ends(path):
@@ -1175,7 +1180,8 @@ def journal_ends(path):
                 except Exception:
                     continue
                 if isinstance(row, dict) and isinstance(row.get('agentId'), str):
-                    word = {'result': 'completed', 'failed': 'failed', 'started': ''}.get(row.get('type'))
+                    kind = row.get('type')
+                    word = {'result': 'completed', 'failed': 'failed', 'started': ''}.get(kind if isinstance(kind, str) else None)
                     if word is not None:
                         ends[row['agentId']] = word
     except OSError:
@@ -1195,6 +1201,13 @@ def end_of(agent, info, journal):
     return {'answered': 'completed', 'open': '', '': ''}.get(said, said) or 'unknown'
 
 
+def tells_end(raw, default_agent):
+    """Whether a big row may say how an agent ended: a notice, or an agent call's
+    own result, which names that agent (an agent's own rows each name itself)."""
+    return (b'"kind":"task-notification"' in raw
+            or raw.count(b'"agentId":"') > (0 if default_agent == 'main' else 1))
+
+
 def scan_file(path, default_agent, agents, events, owners, spawns, info):
     """Fold one transcript file into the session's agents and events."""
     try:
@@ -1209,7 +1222,7 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                 if raw.startswith(b'{"type":"api-request"'):
                     sent_effort(raw, agents.get(default_agent))
                 continue
-            if b'"type":"queued_command"' in raw[:400] and len(raw) < 60000:
+            if b'"type":"queued_command"' in raw[:400]:
                 # A message typed while the chat was busy, delivered into its running turn.
                 queued_message(raw, default_agent, info)
                 continue
@@ -1225,7 +1238,7 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                     except Exception:
                         pass
                 continue
-            if is_user and len(raw) > 60000:
+            if is_user and len(raw) > 60000 and not tells_end(raw, default_agent):
                 # A big tool result: only its time matters.
                 m = TS_RE.search(raw[-4000:]) or TS_RE.search(raw[:4000])
                 aid = default_agent
@@ -1271,10 +1284,12 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                 # A transcript from before origins were stamped: a plain string
                 # turn of the main loop is a person's. A peer's message is not.
                 # Nor is word that a task ended.
+                sender = origin_kind(rec)
+                noticed = sender == 'task-notification' or (
+                    not rec.get('origin') and isinstance(content, str) and content.startswith('<task-notification>'))
                 human = origin == 'human' or (
-                    origin is None and origin_kind(rec) in (None, 'human') and aid == 'main'
-                    and isinstance(content, str) and not rec.get('isMeta')
-                    and not content.startswith('<task-notification>'))
+                    origin is None and sender in (None, 'human') and aid == 'main'
+                    and isinstance(content, str) and not rec.get('isMeta') and not noticed)
                 text = ''
                 has_image = False
                 if isinstance(content, str):
@@ -1285,10 +1300,9 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                             continue
                         if block.get('type') == 'image':
                             has_image = True
-                        elif block.get('type') == 'text' and not text:
-                            text = block.get('text') or ''
-                if not human and '<task-notification>' in text and (
-                        text.startswith('<task-notification>') or origin_kind(rec) == 'task-notification'):
+                        elif block.get('type') == 'text' and not text and isinstance(block.get('text'), str):
+                            text = block['text']
+                if not human and noticed:
                     note_notice(info, text, t)
                 back = rec.get('toolUseResult')
                 if isinstance(back, dict):

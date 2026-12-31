@@ -51,13 +51,19 @@ test("a crowd's groups count failures apart from what is done", async () => {
   expect(svg.includes(' · 3 failed · 2 stopped<')).toBe(true)
 })
 
+test("a chat that ended in another's replay is not counted as done", async () => {
+  const svg = still(chat(Array.from({ length: 20 }, () => 'ended')), 'end')
+  expect(svg.includes('>20 ended<')).toBe(true)
+  expect(/\d done/.test(svg)).toBe(false)
+})
+
 test('every state has a word and a mark of its own, and falls in one count', async () => {
-  const states = ['running', 'pending', 'idle', 'failed', 'killed', 'completed', 'no-such-state']
+  const states = ['running', 'pending', 'idle', 'failed', 'killed', 'completed', 'ended', 'no-such-state']
   expect(new Set(states.map(wordOf)).size).toBe(states.length)
   expect(new Set(states.map(glyphOf)).size).toBe(states.length)
   const n = tallyOf(states.map(status => ({ status })))
-  expect(Object.values(n)).toEqual([1, 1, 1, 1, 1, 1, 1])
-  expect(tallyWords({ ...n, idle: 0, done: 0 }, ['done'])).toBe('1 running · 1 waiting · 1 failed · 1 stopped · 0 done · 1 unknown')
+  expect(Object.values(n)).toEqual([1, 1, 1, 1, 1, 1, 1, 1])
+  expect(tallyWords({ ...n, idle: 0, done: 0, ended: 0 }, ['done'])).toBe('1 running · 1 waiting · 1 failed · 1 stopped · 0 done · 1 unknown')
 })
 
 test('a reviewer is not drawn with a tick', async () => {

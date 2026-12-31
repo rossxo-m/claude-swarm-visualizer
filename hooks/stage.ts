@@ -16,7 +16,7 @@ import type { Folder, HistoryModel, Prepared } from './data'
 import { clip, esc } from './format'
 import { historyTies } from './history-ties'
 import { dotsPath, shapesPath } from './stage-paths'
-import { ACCENT, MAIN_COLOR, TOOL_LOOK, PALETTE, SKIN, SPARK_CSS, claudeSparkSvg, colorKeyOf, colorOfAgentKey, foldGroups, groupLabelSvg, iconOf, panelSvg, tallyOf, wordOf } from './graph'
+import { ACCENT, MAIN_COLOR, TOOL_LOOK, PALETTE, SKIN, SPARK_CSS, claudeSparkSvg, colorKeyOf, colorOfAgentKey, foldGroups, groupLabelSvg, iconOf, panelSvg, tallyOf, tallyWords, wordOf } from './graph'
 import { RING_MAX, TREE, layoutRadial, layoutTree, radialPath, treePath } from './layout'
 import {
   ACTION_KINDS,
@@ -575,7 +575,9 @@ function drawReplay(o: ReplayStageOptions, detail: 0 | 1 | 2): string {
         const started = g.members.filter(i => p.spans[i]!.start <= t)
         const n = tallyOf(started.map(i => ({ status: statusAt(i) })))
         // Before a group's first agent starts, its size says more than "0 done".
-        if (started.length > 0) lead = n.unknown > 0 ? `${n.done} done · ${n.unknown} unknown` : `${n.done} done`
+        if (started.length > 0) {
+          lead = tallyWords({ ...n, running: 0, waiting: 0, idle: 0, failed: 0, stopped: 0 }, n.ended > 0 ? [] : ['done'])
+        }
         if (n.running > 0) live = ` · ${n.running} running`
         if (n.failed > 0) bad = ` · ${n.failed} failed`
         if (n.stopped > 0) bad += ` · ${n.stopped} stopped`
