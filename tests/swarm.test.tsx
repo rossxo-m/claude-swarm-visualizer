@@ -161,7 +161,7 @@ type Stub = (event: string, hook: (...a: any[]) => unknown) => void
 let opens = 0
 
 /** Stands for the engine: the clock, the agent list and the index on disk. */
-function engine(on: Stub, agents: AgentInfo[]) {
+function engine(on: Stub, agents: AgentInfo[], index: { sessions?: string; runs?: string[][] } = {}) {
   opens = 0
   on('command.register', () => ({ value: { command: 'swarm' } }))
   on('ui.open', () => {
@@ -175,12 +175,15 @@ function engine(on: Stub, agents: AgentInfo[]) {
   on('env.get', () => ({ value: '/home/test' }))
   on('fs.exists', (_: unknown, e: { path: string }) => ({
     value:
-      /[\\/]sessions\.json$/.test(e.path) || /[\\/]replay[\\/]s[13]\.json$/.test(e.path),
+      /[\\/]sessions\.json$/.test(e.path) || /[\\/]replay[\\/](s[13]|live-session)\.json$/.test(e.path),
   }))
   on('fs.read', (_: unknown, e: { path: string }) => ({
-    value: /[\\/]sessions\.json$/.test(e.path) ? SESSIONS : /[\\/]s3\.json$/.test(e.path) ? CODEX_REPLAY : REPLAY,
+    value: /[\\/]sessions\.json$/.test(e.path) ? (index.sessions ?? SESSIONS) : /[\\/]s3\.json$/.test(e.path) ? CODEX_REPLAY : REPLAY,
   }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '{"sessions": 2}', stderr: '' } }))
+  on('process.run', (_: unknown, e: { argv: string[] }) => {
+    index.runs?.push(e.argv.slice(3))
+    return { value: { exitCode: 0, stdout: '{"sessions": 2}', stderr: '' } }
+  })
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   on('tool.call', (_: unknown, e: { tool: string }) => ({
     result:
@@ -506,6 +509,35 @@ test('live tool calls land in their folders, and a call to another agent is told
   expect(await appears(ui, { type: 'Text', text: '→ src' })).toBe(true)
   const after = (await ui.find({ type: 'Svg' })) as { props: { source?: string } } | undefined
   expect(after?.props.source).toBe(before?.props.source)
+  await ui.unmount()
+})
+
+for (const [name, index, wants] of [
+  ['a full refresh follows a replay when the list has none of its version behind it', { partial: true }, true],
+  ['a full refresh follows a replay when the list is old', { generatedAt: NOW - 3_600_000 }, true],
+  ['a replay over a fresh list asks for no full refresh', {}, false],
+] as const) {
+  test(name, async ($, on) => {
+    const runs: string[][] = []
+    engine(on as Stub, [], { sessions: JSON.stringify({ ...JSON.parse(SESSIONS), ...index }), runs })
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await $.command.run({ command: 'swarm', args: 'replay' } as unknown as Parameters<typeof $.command.run>[0])
+    expect(await appears(ui, { type: 'Button', key: 'replay-toggle' })).toBe(true)
+    for (let i = 0; i < 60 && runs.length < 2; i++) await new Promise<void>(done => setTimeout(() => done(), 5))
+    expect(runs[0]).toEqual(['--session', 'live-session'])
+    expect(runs.slice(1, 2)).toEqual(wants ? [[]] : [])
+    await ui.unmount()
+  })
+}
+
+test('replays that could not be removed are owned up to', async ($, on) => {
+  const kept = '2 replays of chats no longer found were kept: could not read /x'
+  engine(on as Stub, [], { sessions: JSON.stringify({ ...JSON.parse(SESSIONS), kept }) })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-chats' })
+  expect(await appears(ui, { type: 'Text', text: /2 replays of chats no longer found were kept/ })).toBe(true)
   await ui.unmount()
 })
 

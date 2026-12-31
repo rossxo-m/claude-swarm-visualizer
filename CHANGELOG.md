@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.1 (2026-12-31)
+
+Privacy fixes for the history index.
+
+- The index is private to your account on macOS and Linux: folders are created
+  0700 and files 0600, copies pulled from remotes included. Each run tightens
+  what an earlier version left readable.
+- URLs are kept without their user info, query and fragment, in the index and
+  in the pane. The program name kept for a Codex, Cursor or Antigravity command
+  skips leading KEY=value words, and is left out when it cannot be told apart.
+- Replays of deleted chats are removed after a full run that read everything,
+  and so are their copies from remotes and the copy of a machine no longer
+  pulled from. Nothing is removed when a source could not be read, a chat
+  failed to index, a remote pull fell short, or only one chat was indexed, nor
+  for a day after every chat of a tool or account goes at once; Chats says what
+  was kept and why. Tools that delete old chats themselves, as Claude Code does
+  after 30 days by default, now take their replays with them.
+- Codex chats are found when only `archived_sessions` is left, and through a
+  linked folder, so that neither is taken for deleted.
+- Chat ids are checked in full before they name a file or open a database.
+- Index VERSION 16: every machine, remotes included, reindexes once, so replays
+  written by an earlier version are replaced. The first refresh takes as long
+  as a first index. A replay that is kept without being indexed again, such as
+  a copy from a machine that cannot be reached, keeps its old text until then.
+- Replaying one chat no longer replaces the full list or marks it as updated,
+  which an index version change would have caused. A full refresh follows when
+  one is due.
+- README: what the index keeps, for how long, and how to delete it.
+
 ## 0.5.0 (2026-11-29)
 
 Merged the Mac 0.3.0 line with the PC 0.4.0 line. Both lines grew from 0.2.0

@@ -33,11 +33,32 @@ The indexer reads local records across accounts and projects, including Claude C
 python3 -I scripts/index_history.py --local-only
 ```
 
-Keep `~/.claude/swarm-visualizer/` private. Its JSON index, replay files, and cache can contain prompt excerpts, session IDs, account labels, hostnames, paths, and tool activity. Filtering the view does not limit collection.
+### What the index keeps
+
+The index lives in `~/.claude/swarm-visualizer/`. It holds chat titles, the start of prompts and agent tasks, call descriptions, search text, URLs, file and folder names, session IDs, account labels, hostnames, and the names and times of tool calls. For Codex, Cursor, and Antigravity it also holds the name of the program each shell command ran. File contents, tool results, and whole commands are not kept. Filtering the view does not limit collection.
+
+- **Credentials.** A URL is stored without its user name, password, query, and fragment. A command’s leading `KEY=value` words are skipped. This is not a secret scanner: a secret in a prompt, a title, a description, search text, or the path of a URL is kept if it falls in the part that is stored. So is part of a password that contains an unescaped `/`.
+- **Access.** On macOS and Linux the folder is readable only by your account (folders `0700`, files `0600`), and each run tightens anything an older version left open. On Windows it takes the permissions of your user folder. Keep it out of shared folders and public backups.
+
+### How long it is kept, and how to delete it
+
+A replay is kept as long as its chat. To remove one, delete the chat in the tool that made it and select **Refresh** in Chats. A full refresh removes the replays of chats that are gone, along with their copies from other machines. If every chat of a tool or account, here or on another machine, disappears at once, their replays are kept for a day in case the folder is only out of reach. If you take a machine out of `remotes`, or pulled it once with `--remote`, the next full refresh removes its copy.
+
+Some tools delete old chats by themselves. Claude Code removes transcripts after `cleanupPeriodDays`, 30 days unless you change it, and their replays go with them.
+
+A refresh keeps every old replay when it cannot be sure a chat is gone: a folder or database could not be read, a chat failed to index, compressed Codex rollouts were found without `zstd`, or a remote did not answer in full. Chats then says how many it kept and why. Replaying one chat never deletes anything.
+
+To delete the whole index at once, close the pane and run this. It keeps `config.json`.
+
+```sh
+cd ~/.claude/swarm-visualizer && rm -rf replay remote sessions.json cache.json
+```
+
+The next refresh rebuilds the index from the chats that still exist. A machine you pull from has an index of its own in the same place, so delete it there too.
 
 Two optional integrations are disabled by default.
 
-- **SSH history** runs the indexer on a trusted host and copies its index and changed replay files back. Use `--remote HOST` instead of `--local-only` for a single pull. A `remotes` list in the index directory’s `config.json` enables pulls on future full refreshes.
+- **SSH history** runs the indexer on a trusted host, which writes an index there, and copies that index and its changed replay files back. Use `--remote HOST` instead of `--local-only` for a single pull. A `remotes` list in the index directory’s `config.json` enables pulls on future full refreshes.
 - **ControlCenter** stays off unless you set `controlCenter` to a loopback HTTP(S) origin. This adds a dashboard link containing the session ID. If `~/.controlcenter` exists, the plugin also writes the selected session ID and timestamp to `~/.controlcenter/swarm/selection.json`.
 
 ## Development

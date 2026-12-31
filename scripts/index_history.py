@@ -40,6 +40,26 @@ Writes under the output folder (~/.claude/swarm-visualizer):
   remote/<host>/          the last copy pulled from each remote, and
                           health.json: its failed pulls in a row
 
+What it keeps in words, each cut short: titles, the start of prompts and
+agents' tasks, call descriptions, search text, file and folder names, the name
+of the program a Codex, Cursor or Antigravity command ran, and URLs. A URL
+loses its user info, query and fragment, and a command its leading KEY=value
+words; a secret typed anywhere else in that text is kept as it stands. File
+contents, tool results and whole commands are not kept.
+
+On macOS and Linux every folder it makes is 0700 and every file 0600, and each
+run closes any an older version left open. On Windows they take the rules of
+the folder they are in.
+
+A replay lasts as long as its chat. A full run that read everything removes the
+replays, and the copies pulled from remotes, of chats that are gone, and the
+copy of a machine it no longer pulls from. It removes nothing when a folder or
+database could not be read, a chat failed to index, a remote did not answer in
+full, or it was asked for one chat (--session) or one folder (--projects), nor
+for a day after every chat of a tool or account goes at once. With --local-only
+the copies from remotes are left alone. Only files this script wrote, inside
+the output folder and not through a link, are ever removed.
+
 Standard library only, and runs on macOS, Linux and Windows. Sources are only
 read. Nothing is sent anywhere except the ssh runs named above.
 """
@@ -55,6 +75,7 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -67,7 +88,7 @@ try:
 except ImportError:  # pragma: no cover
     pathname2url = None
 
-VERSION = 15
+VERSION = 16
 MAX_EVENTS = 6000
 TS_RE = re.compile(rb'"timestamp":"([0-9T:\.\-]+)Z"')
 SKIP_PREFIXES = (b'{"type":"api-request', b'{"type":"queue-operation', b'{"type":"file-history',
@@ -75,12 +96,28 @@ SKIP_PREFIXES = (b'{"type":"api-request', b'{"type":"queue-operation', b'{"type"
 IS_WINDOWS = os.name == 'nt'
 HOST = (socket.gethostname() or 'localhost').split('.')[0]
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
-SAFE_ID = re.compile(r'^[A-Za-z0-9_-]+$')
+SAFE_ID = re.compile(r'[A-Za-z0-9_-]+')
 REMOTE_BUDGET = 240.0
 # After a failed pull a remote is left alone for a while, doubling with each
 # failure in a row: a dead machine cost every full run the whole budget.
 BACKOFF_FIRST = 5 * 60.0
 BACKOFF_MOST = 30 * 60.0
+# What this run could not read, and the ids it refused. Filled as it goes.
+# Anything in UNREAD keeps every old replay: a chat that was not seen may
+# still be there.
+UNREAD = []
+REFUSED = []
+
+
+def safe_id(rid):
+    """Whether a chat id may name a file: the whole of it, not only its start."""
+    return isinstance(rid, str) and SAFE_ID.fullmatch(rid) is not None
+
+
+def refuse_id(rid, where):
+    """A chat id that could name a file somewhere else: left out, and said so."""
+    REFUSED.append(where)
+    say('skip %s chat: unsafe id %s' % (where, clip(ascii(rid), 60)))
 
 
 def ts_ms(text):
@@ -100,7 +137,8 @@ MENTION_RE = re.compile(r'@"[^"]*"|@\S+|\[Image[^\]]*\]|<[^>]{1,80}>')
 
 def clean_title(text):
     """A first prompt as a title: file mentions and markup dropped."""
-    text = ' '.join(MENTION_RE.sub(' ', text or '').split())
+    # URLs first: dropping '@host' would leave the user info before it.
+    text = ' '.join(MENTION_RE.sub(' ', strip_urls(text or '')).split())
     return text if len(text) >= 3 else ''
 
 
@@ -109,20 +147,74 @@ def local_day(ms):
     return datetime.date.fromtimestamp(ms / 1000).toordinal() - 719163
 
 
+# What may follow '://' as a machine's name. Anything else there means the URL
+# was not understood, and none of it is kept.
+URL_HOST_RE = re.compile(r'(?:\[[0-9A-Fa-f:.]*\]|[\w.-]*)(?::[0-9]*)?')
+# To the next space, by one list of spaces for Python and JavaScript.
+URL_REST_RE = re.compile(r'://[^\s\x1c-\x1f\x85\ufeff]*')
+URL_END_RE = re.compile(r'[?#]')
+
+
+def url_rest(rest):
+    """What follows a URL's '://', without its user info, query and fragment. A
+    URL may sit in another's path, and a list without spaces reads as one."""
+    whole = rest.replace('\\', '/')
+    end = URL_END_RE.search(whole)
+    cut, last_at = end.start() if end else len(whole), whole.rfind('@')
+    out, pos = [], 0
+    while True:
+        slash = whole.find('/', pos, cut)
+        stop = cut if slash < 0 else slash
+        where = whole[pos:stop]
+        host = where.rpartition('@')[2]
+        name = host if host.startswith('[') else host.rstrip('.,;:!)>]}\'"`\u2026')
+        # An '@' further on, after what reads as 'user:123' or with no '/'
+        # before it: a password held the '/', '?' or '#' that seemed to end
+        # the name.
+        if not URL_HOST_RE.fullmatch(name) or last_at >= stop and (
+                slash < 0 or ':' in where and '@' not in where):
+            out.append('\u2026')
+            break
+        inner = whole.find('://', slash + 1, cut) if slash >= 0 else -1
+        if inner < 0:
+            out.append(host + whole[stop:cut])
+            break
+        out.append(host + whole[stop:inner + 3])
+        pos = inner + 3
+    return ''.join(out)
+
+
+def strip_urls(text):
+    """Text with the user info, query and fragment taken off every URL in it:
+    the parts that carry passwords and tokens. The pane's `stripUrls`
+    (hooks/format.ts) is the same rule."""
+    if '://' not in text:
+        return text
+    return URL_REST_RE.sub(lambda m: '://' + url_rest(m.group()[3:]), text)
+
+
+def clean_url(url):
+    """A value known to be a URL; one written without its scheme is cleaned too."""
+    return strip_urls(url) if '://' in url else url_rest(url.strip())
+
+
 def clip(text, n):
-    text = ' '.join(str(text).split())
+    """Text cut to fit, on one line, its URLs stripped. Every title, prompt and
+    label the index keeps passes through here; strip before any other cut."""
+    text = ' '.join(strip_urls(str(text)).split())
     return text if len(text) <= n else text[: n - 1] + '\u2026'
 
 
 def base_name(path):
-    path = str(path).replace('\\', '/').rstrip('/')
+    path = strip_urls(str(path)).replace('\\', '/').rstrip('/')
     if path.startswith('file://'):
         path = path[7:]
     return path.rsplit('/', 1)[-1] or path
 
 
 def detail_of(name, inp):
-    """A few words on what a tool call was about; never its payload."""
+    """A few words on what a tool call was about: its description, a file or
+    folder name, search text, or a URL without its credentials and query."""
     if not isinstance(inp, dict):
         return ''
     for key in ('description', 'file_path', 'path', 'pattern', 'query', 'url', 'skill', 'subject'):
@@ -130,8 +222,58 @@ def detail_of(name, inp):
         if isinstance(val, str) and val:
             if key in ('file_path', 'path'):
                 val = base_name(val) or val
+            elif key == 'url':
+                val = clean_url(val)
             return clip(val, 48)
     return ''
+
+
+# One word of a shell command, quotes and all.
+SHELL_WORD_RE = re.compile(r'''(?:[^\s"'`\\;&|()<>]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+''')
+SHELL_GAP_RE = re.compile(r'(?:[\s;&|(){}!]|\\\r?\n)*')
+SHELL_SET_RE = re.compile(r'[$\w:.-]+(?:\[[^\]]*\])?\+?=')
+PROGRAM_RE = re.compile(r'[\w.+-]+')
+SHELL_RUN_RE = re.compile(r'-[a-z]*c|-command|/c', re.I)
+
+
+def program_of(command):
+    """The program a shell command runs, by name: its first word past any
+    KEY=value ones, whose values are often secrets. '' whenever the words
+    cannot be told apart for certain."""
+    if isinstance(command, list):
+        # ['zsh', '-lc', '<script>'] runs the script; any other list is a
+        # program and its arguments.
+        words = [w for w in command if isinstance(w, str)]
+        if len(words) > 2 and SHELL_RUN_RE.fullmatch(words[-2]):
+            command = words[-1]
+        else:
+            return program_name(words[0]) if words else ''
+    if not isinstance(command, str):
+        return ''
+    command, pos = command[:4000], 0
+    while True:
+        pos = SHELL_GAP_RE.match(command, pos).end()
+        word = SHELL_WORD_RE.match(command, pos)
+        if not word:
+            return ''
+        pos, word = word.end(), word.group()
+        # A quote left open, a substitution, a redirection: not one plain word.
+        if pos < len(command) and command[pos] not in ' \t\r\n;&|)':
+            return ''
+        if not SHELL_SET_RE.match(word):
+            return program_name(word)
+        if word.endswith('=') or re.match(r'&(?!&)|\|(?!\|)', command[pos:pos + 2]):
+            return ''   # its value may be the next word
+        plain = re.sub(r'\$\{\w+\}', '', word)
+        if '$(' in plain or '${' in plain or '`' in plain or (word.startswith('$') and '\\' in word):
+            return ''   # its value may hold spaces of its own
+
+
+def program_name(word):
+    if '=' in word:
+        return ''
+    name = base_name(word.replace('"', '').replace("'", ''))
+    return clip(name, 48) if PROGRAM_RE.fullmatch(name) else ''
 
 
 def dir_of(name, inp):
@@ -193,7 +335,7 @@ def place_of(raw, cwd):
         return clip(raw, 28)
 
     def norm(path):
-        path = str(path).replace('\\', '/').rstrip('/')
+        path = strip_urls(str(path)).replace('\\', '/').rstrip('/')
         if path.startswith('file://'):
             path = path[7:]
         return path[4:] if path.startswith('//?/') else path
@@ -376,11 +518,71 @@ def read_json(path, default=None):
         return default
 
 
-def write_json(path, data):
-    # Per process: two runs at once (the pane and a timer) must not share one.
+def private_dir(path):
+    """Make a folder, and any missing above it, open to this account alone.
+    One that is already there is left as it is."""
+    path = os.path.abspath(path)
+    if os.path.isdir(path):
+        return
+    if os.path.dirname(path) != path:
+        private_dir(os.path.dirname(path))
+    try:
+        if IS_WINDOWS:
+            # The profile folder's own rules already keep other accounts out. A
+            # mode here would write new ones that lock out this same account
+            # when it is not elevated, as an ssh run there is.
+            os.mkdir(path)
+        else:
+            os.mkdir(path, 0o700)
+    except FileExistsError:
+        if not os.path.isdir(path):
+            raise
+
+
+def private_tmp(path, mode='xb', **kw):
+    """(name, handle) of a new file beside `path` that only this account can
+    read from the moment it exists. Named per process: two runs at once (the
+    pane and a timer) must not share one."""
     tmp = '%s.%d.tmp' % (path, os.getpid())
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(data, fh, separators=(',', ':'))
+    drop(tmp)   # left by a run that died
+    return tmp, open(tmp, mode, opener=lambda name, flags: os.open(name, flags, 0o600), **kw)
+
+
+def drop(path):
+    """Remove a file; False when it is still there."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+def write_json(path, data):
+    tmp, handle = private_tmp(path, 'x', encoding='utf-8')
+    try:
+        with handle as fh:
+            json.dump(data, fh, separators=(',', ':'))
+        put_in_place(tmp, path)
+    except BaseException:
+        drop(tmp)
+        raise
+
+
+def copy_in(src, path):
+    """An open file's bytes, as a private file at `path`."""
+    tmp, handle = private_tmp(path)
+    try:
+        with handle as fh:
+            shutil.copyfileobj(src, fh)
+        put_in_place(tmp, path)
+    except BaseException:
+        drop(tmp)
+        raise
+
+
+def put_in_place(tmp, path):
     # Windows refuses to replace a file another process holds open (the pane
     # reading a replay, a virus scan): wait it out briefly before giving up.
     for attempt in range(8):
@@ -399,6 +601,227 @@ def say(text):
         sys.stderr.write(text.encode('ascii', 'replace').decode('ascii') + '\n')
     except Exception:
         pass
+
+
+# ---- What could be read, and the tool's own folder ---------------------------
+
+def unread(path, err=None):
+    UNREAD.append(str(path))
+    say('cannot read %s%s' % (path, ': %s' % err if err else ''))
+
+
+def not_there(path):
+    """A missing path is gone, unless a link on the way to it leads nowhere:
+    then its disk is not mounted, say, and that is noted in UNREAD."""
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    if not os.path.exists(path):
+        unread(path, 'its target is missing')
+
+
+def is_folder(path):
+    """os.path.isdir, but a folder that is there and refuses is noted in UNREAD."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        not_there(path)
+    except OSError as err:
+        unread(path, err)
+    return False
+
+
+def is_there(path):
+    """os.path.exists, but a file that is there and refuses is noted in UNREAD."""
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        not_there(path)
+    except OSError as err:
+        unread(path, err)
+    return False
+
+
+def has_data(path):
+    """is_there, and not an empty file: a database holds something from its first table on."""
+    return is_there(path) and os.path.getsize(path) > 0
+
+
+def names_in(path):
+    """A folder's names, sorted; [] when it is not there, or refuses (noted in UNREAD)."""
+    try:
+        return sorted(os.listdir(path))
+    except (FileNotFoundError, NotADirectoryError):
+        not_there(path)
+    except OSError as err:
+        unread(path, err)
+    return []
+
+
+def own_folder(out, *parts):
+    """A folder inside the output folder, or None when it is missing or a link
+    leads it somewhere else. Nothing outside is ever changed or removed."""
+    path = os.path.join(out, *parts)
+    want = os.path.join(os.path.realpath(out), *parts)
+    if os.path.isdir(path) and os.path.normcase(os.path.realpath(path)) == os.path.normcase(want):
+        return path
+    return None
+
+
+def own_files(folder):
+    """The plain files directly in one of the tool's folders: (name, path, stat)."""
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    yield entry.name, entry.path, st
+    except OSError as err:
+        say('cannot list %s: %s' % (folder, err))
+
+
+def remote_copies(out):
+    """The names of the machines a copy is kept of."""
+    folder = own_folder(out, 'remote')
+    return [name for name in (names_in(folder) if folder else []) if own_folder(out, 'remote', name)]
+
+
+INDEX_FILE_RE = re.compile(r'(?:sessions|cache|health|state)\.json(?:(?:\.\d+)?\.tmp)?')
+INDEX_TMP_RE = re.compile(r'(?:sessions|cache)\.json\.\d+\.tmp')
+INDEX_HEAD_RE = re.compile(rb'\{"v":\d+,"(?:generatedAt|sessions)":')
+TMP_RE = re.compile(r'(.+)\.json(?:\.\d+)?\.tmp')
+# A tool whose chats all went at once may be on a disk that is away, or not
+# shared with where this runs: its replays wait this long before they go.
+AWAY_MS = 24 * 3600 * 1000
+REPLAY_HEAD_RE = re.compile(rb'^\{"v":\d+,"id":("(?:[^"\\]|\\.)*")')
+
+
+def tighten(out, home):
+    """Close what an earlier version left open to other accounts: the output
+    folder first, which shuts them out at once, then what is in it."""
+    if IS_WINDOWS:
+        return   # its modes say nothing about other accounts
+
+    def close(path, mode, want):
+        if stat.S_IMODE(mode) != want:
+            try:
+                os.chmod(path, want)
+            except OSError as err:
+                say('cannot make %s private: %s' % (path, err))
+
+    real = os.path.realpath(out)
+    theirs = [os.path.realpath(p) for p in (home, os.path.join(home, '.claude'))]
+    # --out may name a folder that is not only this tool's.
+    if not any(p == real or p.startswith(real.rstrip(os.sep) + os.sep) for p in theirs):
+        close(real, os.stat(real).st_mode, 0o700)
+    for name, path, st in own_files(out):
+        if INDEX_FILE_RE.fullmatch(name):
+            close(path, st.st_mode, 0o600)
+    copies = [name for name in remote_copies(out) if is_copy(os.path.join(out, 'remote', name))]
+    for parts in [('replay',), ('remote',)] + [('remote', name) + rest for name in copies for rest in ((), ('replay',))]:
+        folder = own_folder(out, *parts)
+        if folder:
+            close(folder, os.stat(folder).st_mode, 0o700)
+            for name, path, st in own_files(folder):
+                if stat.S_IMODE(st.st_mode) != 0o600 and (
+                        INDEX_FILE_RE.fullmatch(name) if len(parts) == 2 else is_replay(path, replay_name(name))):
+                    close(path, st.st_mode, 0o600)
+
+
+def replay_name(name):
+    """The chat id a replay, or a temp file of one, is named for."""
+    tmp = TMP_RE.fullmatch(name)
+    return tmp.group(1) if tmp else name[:-5] if name.endswith('.json') else ''
+
+
+def is_replay(path, rid):
+    """Whether a file is a replay this tool wrote for that chat."""
+    try:
+        with open(path, 'rb') as fh:
+            head = REPLAY_HEAD_RE.match(fh.read(1024))
+        return bool(head) and json.loads(head.group(1)) == rid
+    except (OSError, ValueError):
+        return False
+
+
+def source_of(key):
+    """Where a cached chat was read from: a Claude or Codex folder, or a tool."""
+    tool = key.partition(':')[0]
+    return key.partition('|')[0] if tool in ('claude', 'codex') else tool
+
+
+def drop_replays(folder, keep, began, count_only=False):
+    """Remove the replays in one of the tool's folders whose chats are not in
+    `keep` (ids in lower case, as some disks ignore case). One written since
+    this run began belongs to another run, and stays. Returns how many went,
+    or would."""
+    gone = 0
+    for name, path, st in list(own_files(folder)):
+        tmp = TMP_RE.fullmatch(name)
+        if tmp:
+            # Left by a run that died; an hour is past any that still runs.
+            if not count_only and st.st_mtime < began - 3600 and is_replay(path, tmp.group(1)):
+                drop(path)
+        elif name.endswith('.json') and name[:-5].lower() not in keep and st.st_mtime < began - 2 \
+                and is_replay(path, name[:-5]):
+            if count_only or drop(path):
+                gone += 1
+            else:
+                say('cannot remove %s' % path)
+    return gone
+
+
+def is_copy(folder):
+    """Whether a folder under remote/ is this tool's copy of a machine."""
+    state = read_json(os.path.join(folder, 'state.json'))
+    health = read_json(os.path.join(folder, 'health.json'))
+    return isinstance(state, dict) and 'manifest' in state or isinstance(health, dict) and 'fails' in health
+
+
+def prune(out, keep, pulls, local_only, began):
+    """Remove the replays of chats that are gone: those not in `keep` (ids in
+    lower case). Only after a run that read everything: see `main`. Returns how
+    many went."""
+    gone = 0
+    pulled = {}
+    for pull in pulls:
+        pulled.setdefault(pull.alias.lower(), set()).update(pull.ids)
+    for name in [] if local_only else remote_copies(out):
+        folder = own_folder(out, 'remote', name, 'replay')
+        if name.lower() in pulled:
+            if folder:
+                gone += drop_replays(folder, pulled[name.lower()], began)
+        else:
+            # A machine no longer pulled from.
+            home = own_folder(out, 'remote', name)
+            if not is_copy(home):
+                continue
+            if folder:
+                gone += drop_replays(folder, set(), began)
+                if any(is_replay(path, replay_name(n)) for n, path, _st in own_files(folder)):
+                    continue   # one is in use: the rest goes with it, next time
+            for n, path, st in list(own_files(home)):
+                if INDEX_FILE_RE.fullmatch(n) and st.st_mtime < began - 2:
+                    drop(path)
+            for path in (os.path.join(home, 'replay'), home):
+                try:
+                    os.rmdir(path)   # only ever an empty one
+                except OSError:
+                    pass
+    for name, path, st in list(own_files(out)):
+        if INDEX_TMP_RE.fullmatch(name) and st.st_mtime < began - 3600:
+            try:
+                with open(path, 'rb') as fh:
+                    mine = INDEX_HEAD_RE.match(fh.read(64))
+            except OSError:
+                continue
+            if mine:
+                drop(path)
+    folder = own_folder(out, 'replay')
+    return gone + (drop_replays(folder, keep, began) if folder else 0)
 
 
 def account_of(name, prefix):
@@ -586,7 +1009,7 @@ def desktop_record(meta):
         return 0
     spawned = meta.get('spawnedFrom')
     spawned = spawned if isinstance(spawned, dict) else {}
-    title = meta.get('title') if isinstance(meta.get('title'), str) else ''
+    title = strip_urls(meta['title']) if isinstance(meta.get('title'), str) else ''
     rec = {
         'local': local_id,
         'sid': sid,
@@ -688,6 +1111,8 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
     try:
         handle = open(path, 'rb')
     except OSError:
+        if default_agent == 'main':
+            raise   # a chat that cannot be read is not an empty one
         return
     with handle:
         for raw in handle:
@@ -1085,13 +1510,13 @@ def claude_homes(home, projects=None):
         name = os.path.basename(os.path.dirname(os.path.abspath(projects)))
         return [(projects, account_of(name, '.claude'))]
     found, seen = [], set()
-    names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(home, '.claude*')))
+    names = names_in(home)
     names.sort(key=lambda n: (n != '.claude', n))
     for name in names:
         if name != '.claude' and not name.startswith('.claude-'):
             continue
         path = os.path.join(home, name, 'projects')
-        if not os.path.isdir(path):
+        if not is_folder(path):
             continue
         real = os.path.normcase(os.path.realpath(path))
         if real in seen:
@@ -1119,23 +1544,24 @@ BIG_LINE = 2000000
 def codex_homes(home):
     """(home folder, account, sessions folders) for every Codex home, each once."""
     found, seen = [], set()
-    names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(home, '.codex*')))
+    names = names_in(home)
     names.sort(key=lambda n: (n != '.codex', n))
     for name in names:
         if name != '.codex' and not name.startswith('.codex-'):
             continue
         root = os.path.join(home, name)
         sessions = os.path.join(root, 'sessions')
-        if not os.path.isdir(sessions):
-            continue
-        real = os.path.normcase(os.path.realpath(sessions))
-        if real in seen:
-            continue
-        seen.add(real)
-        dirs = [sessions]
         archived = os.path.join(root, 'archived_sessions')
-        if os.path.isdir(archived):
-            dirs.append(archived)
+        here = [d for d in (sessions, archived) if is_folder(d)]
+        dirs = []
+        for folder in here:   # homes may share one of the two by a link
+            real = os.path.normcase(os.path.realpath(folder))
+            if real not in seen:
+                seen.add(real)
+                dirs.append(folder)
+        if not dirs and (here or not is_there(os.path.join(root, 'thread_history_1.sqlite'))):
+            continue
+        real = os.path.normcase(os.path.realpath(dirs[0] if dirs else sessions))
         found.append((root, account_of(name, '.codex'), dirs, real))
     return found
 
@@ -1155,6 +1581,8 @@ def open_ro(path):
         try:
             conn = sqlite3.connect(sqlite_uri(path, mode), uri=True, timeout=0.3)
             conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
+            if mode != 'mode=ro' and os.path.exists(path + '-wal') and os.path.getsize(path + '-wal'):
+                unread(path, 'its latest changes are out of reach')
             return conn
         except Exception as err:
             last = err
@@ -1165,7 +1593,11 @@ def load_codex_db(root):
     """Thread facts from state_5.sqlite, read-only; {} when it cannot be read."""
     path = os.path.join(root, 'state_5.sqlite')
     threads, edges = {}, {}
-    if not os.path.exists(path):
+    if not has_data(path):
+        # Chats known to the databases alone need this one to be found.
+        if any(re.fullmatch(r'(?:state|thread_history)_\d+\.sqlite', name) and name != os.path.basename(path)
+               for name in names_in(root)):
+            unread(path, 'it is missing beside its companions')
         return threads, edges, 'missing'
     try:
         conn = open_ro(path)
@@ -1292,11 +1724,20 @@ DB_MARK = 'codexdb:'
 def rollout_files(dirs):
     """thread id -> rollout path, for every rollout under these folders. Codex
     compresses older rollouts to .jsonl.zst; a plain copy wins over one."""
-    files = {}
+    files, walked = {}, set()
     for top in dirs:
-        for root, _dirs, names in os.walk(top):
+        # A year moved to another disk and linked back is still read; each
+        # place once, so a link up the tree does not go round.
+        for root, below, names in os.walk(top, onerror=lambda err: unread(err.filename, err), followlinks=True):
+            real = os.path.normcase(os.path.realpath(root))
+            if real in walked:
+                below[:] = []
+                continue
+            walked.add(real)
             for name in names:
                 if not name.startswith('rollout-'):
+                    if os.path.islink(os.path.join(root, name)):
+                        is_there(os.path.join(root, name))   # a folder whose disk is away reads as a file
                     continue
                 packed = name.endswith('.jsonl.zst')
                 stem = name[:-4] if packed else name
@@ -1321,6 +1762,10 @@ class Unzstd:
 
     def __iter__(self):
         return iter(self.out)
+
+    def failed(self):
+        """Once read to its end: whether the tool could not unpack all of it."""
+        return self.proc.wait() != 0
 
     def readline(self, limit=-1):
         return self.out.readline(limit)
@@ -1375,21 +1820,27 @@ def load_codex_items(root):
     """thread id -> [item count, newest ordinal] in thread_history_1.sqlite; {} when unread."""
     path = os.path.join(root, 'thread_history_1.sqlite')
     found = {}
-    if not os.path.exists(path):
+    if not has_data(path):
+        if any(re.fullmatch(r'thread_history_\d+\.sqlite', name) and name != os.path.basename(path)
+               for name in names_in(root)):
+            unread(path, 'only another version of it is here')
         return found
     try:
         conn = open_ro(path)
-    except Exception:
+    except Exception as err:
+        unread(path, err)
         return found
     try:
         cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('thread_items')")}
         if not {'thread_id', 'item_json', 'rollout_ordinal'} <= cols:
+            unread(path, 'its tables have changed')
             return found
         newest = 'MAX(updated_at_ordinal)' if 'updated_at_ordinal' in cols else 'MAX(rollout_ordinal)'
         for tid, count, top in conn.execute(
                 'SELECT thread_id, COUNT(*), %s FROM thread_items GROUP BY thread_id' % newest):
             found[tid] = [count, top or 0]
-    except Exception:
+    except Exception as err:
+        unread(path, err)
         return {}
     finally:
         conn.close()
@@ -1441,7 +1892,8 @@ def db_lines(path, tid):
     lines = []
     try:
         conn = open_ro(path)
-    except Exception:
+    except Exception as err:
+        unread(path, err)
         return lines
     try:
         cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('thread_items')")}
@@ -1459,8 +1911,8 @@ def db_lines(path, tid):
             line = {'timestamp': iso_ms(at)[:-1] + 'Z', 'type': 'event_msg',
                     'payload': {'type': 'item_completed', 'item': item, 'started_at_ms': at}}
             lines.append(json.dumps(line, separators=(',', ':')).encode() + b'\n')
-    except Exception:
-        pass
+    except Exception as err:
+        unread(path, err)
     finally:
         conn.close()
     return lines
@@ -1505,12 +1957,7 @@ def shell_detail(item):
             for key in ('name', 'path', 'query'):
                 if isinstance(p.get(key), str) and p.get(key):
                     return clip(base_name(p[key]) if key != 'query' else p[key], 48)
-    cmd = item.get('command')
-    text = cmd[-1] if isinstance(cmd, list) and cmd else cmd
-    if isinstance(text, str) and text.strip():
-        word = text.strip().split()[0]
-        return clip(base_name(word.strip('"\'')), 48)
-    return ''
+    return program_of(item.get('command'))
 
 
 def codex_event(item):
@@ -1606,6 +2053,8 @@ def scan_rollout(path, aid, agent, events, info, is_root, since=0, offset=0):
     out_total = 0
     handle = open_from(path, offset)
     if handle is None:
+        if is_root:
+            raise OSError('cannot open %s' % path)   # not an empty chat
         return
     with handle:
         for raw in handle:
@@ -1711,6 +2160,8 @@ def scan_rollout(path, aid, agent, events, info, is_root, since=0, offset=0):
                 nm = NAME_RE.search(head)
                 if t is not None:
                     calls.append((t, nm.group(1).decode('utf-8', 'replace') if nm else 'tool'))
+        if is_root and isinstance(handle, Unzstd) and handle.failed():
+            raise OSError('cannot unpack %s' % path)
     agent.out = out_total
     if own_events == 0 and calls:
         for t, name in calls:
@@ -1769,8 +2220,14 @@ def plan_codex(root):
     history = os.path.join(root['home'], 'thread_history_1.sqlite')
     for tid in threads:
         if tid in root['items'] and (tid not in files or not readable(files[tid])):
+            if not safe_id(tid):
+                refuse_id(tid, 'codex')
+                continue
             files[tid] = DB_MARK + history + '|' + tid
-    for tid in [t for t, path in files.items() if not readable(path)]:
+    packed = [t for t, path in files.items() if not readable(path)]
+    if packed:
+        unread(root['home'], '%d compressed rollouts need the zstd tool' % len(packed))
+    for tid in packed:
         del files[tid]
     metas = {tid: (db_meta(threads.get(tid) or {}) if path.startswith(DB_MARK) else packed_meta(path, root))
              for tid, path in files.items()}
@@ -1978,8 +2435,7 @@ def foreign_call(name, args):
             inp[key] = inp[key][7:] if inp[key].startswith('file://') else inp[key]
     if tool == 'Bash':
         cmd = inp.get('command') or ''
-        word = cmd.strip().split()[0] if cmd.strip() else ''
-        return tool, clip(base_name(word.strip('"\'')), 48), cli_of('Bash', cmd) or inp.get('cwd', '')
+        return tool, program_of(cmd), cli_of('Bash', cmd) or inp.get('cwd', '')
     detail = detail_of(tool, {k: v for k, v in inp.items() if k != 'description'}) or detail_of(tool, inp)
     return tool, detail, dir_of(tool, inp)
 
@@ -2071,19 +2527,26 @@ def agy_workspace(uris):
 
 def agy_summaries(folder):
     path = os.path.join(folder, 'conversation_summaries.db')
-    if not os.path.exists(path):
+    if not has_data(path):
+        if any(name.endswith('.db') for name in names_in(os.path.join(folder, 'conversations'))):
+            unread(path, 'there are conversations, but no list of them')
         return []
     try:
         conn = open_ro(path)
-    except Exception:
+    except Exception as err:
+        unread(path, err)
         return []
     try:
         cols = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info('conversation_summaries')")}
+        if 'conversation_id' not in cols:
+            unread(path, 'its tables have changed')
+            return []
         want = ['conversation_id', 'title', 'preview', 'last_modified_time', 'workspace_uris',
                 'parent_conversation_id', 'agent_name', 'last_user_input_time']
         sel = ', '.join(c if c in cols else 'NULL' for c in want)
         return [dict(zip(want, r)) for r in conn.execute('SELECT %s FROM conversation_summaries' % sel)]
-    except Exception:
+    except Exception as err:
+        unread(path, err)
         return []
     finally:
         conn.close()
@@ -2164,6 +2627,9 @@ def antigravity_chats(home):
             cid = r.get('conversation_id')
             if not cid:
                 continue
+            if not safe_id(cid):   # it names a database to open, and a replay
+                refuse_id(cid, 'antigravity')
+                continue
             old = rows.get(cid)
             if old is None or str(r.get('last_modified_time') or '') > str(old.get('last_modified_time') or ''):
                 merged = dict(old or {})
@@ -2174,7 +2640,7 @@ def antigravity_chats(home):
                     if old.get(k) in (None, '') and v not in (None, ''):
                         old[k] = v
             db = os.path.join(folder, 'conversations', cid + '.db')
-            if os.path.exists(db) and (cid not in dbs or os.path.getsize(db) > os.path.getsize(dbs[cid])):
+            if has_data(db) and (cid not in dbs or os.path.getsize(db) > os.path.getsize(dbs[cid])):
                 dbs[cid] = db
     if not rows:
         return
@@ -2227,7 +2693,7 @@ def index_agy_chat(root_id, members, rows, dbs, account='default'):
     index = {a.id: i for i, a in enumerate(order)}
     rec = rows[root_id]
     title = ' '.join(str(rec.get('title') or '').split()) or clean_title(main.first_prompt) or \
-        ' '.join(str(rec.get('preview') or '').split())[:80] or 'Untitled chat'
+        clip(rec.get('preview') or '', 80) or 'Untitled chat'
     cwd = agy_workspace(rec.get('workspace_uris'))
     return finish_replay(root_id, title, cwd, 'No folder', order, index, events, info['prompts'], [],
                          'antigravity', account, info['io'])
@@ -2329,20 +2795,15 @@ def cursor_model(home):
 
 def cursor_chats(home):
     base = os.path.join(home, '.cursor', 'projects')
-    try:
-        folders = sorted(os.listdir(base))
-    except OSError:
-        return
     model = cursor_model(home)
-    for folder in folders:
+    for folder in names_in(base):
         tdir = os.path.join(base, folder, 'agent-transcripts')
-        try:
-            ids = sorted(os.listdir(tdir))
-        except OSError:
-            continue
-        for cid in ids:
+        for cid in names_in(tdir):
             main = os.path.join(tdir, cid, cid + '.jsonl')
-            if not os.path.exists(main):
+            if not is_there(main):
+                continue
+            if not safe_id(cid):
+                refuse_id(cid, 'cursor')
                 continue
             subs = sorted(glob.glob(os.path.join(tdir, cid, 'subagents', '*.jsonl')))
             # 'win-drive': Windows folder names resolved from their drive (11-21); re-reads old rows once.
@@ -2406,8 +2867,22 @@ class Remote:
         self.host = None
         self.out_dir = None
         self.summary = None
+        # Whether that machine read all of its own chats, whether all that was
+        # asked for came, and the chats it has: what `prune` goes by.
+        self.complete = False
+        self.partial = False
+        self.ids = set()
+        self.held = []
+        # The tools and accounts it had chats of, by its last copy and by this one.
+        self.had = self.tools_of(read_json(os.path.join(self.dir, 'sessions.json')))
+        self.has = set()
         self.thread = threading.Thread(target=self.run_remote)
         self.thread.daemon = True
+
+    def tools_of(self, data):
+        rows = data.get('sessions') if isinstance(data, dict) else None
+        return {'remote:%s|%s:%s' % (self.alias, r.get('tool') or 'claude', r.get('account') or 'default')
+                for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)}
 
     def left(self):
         return self.budget - (time.time() - self.began)
@@ -2430,7 +2905,7 @@ class Remote:
         else:
             health = {'fails': 0, 'at': int(time.time() * 1000)}
         try:
-            os.makedirs(self.dir, exist_ok=True)
+            private_dir(self.dir)
             write_json(os.path.join(self.dir, 'health.json'), health)
         except OSError:
             pass
@@ -2469,6 +2944,8 @@ class Remote:
                     self.manifest = data['manifest']
                     self.host = data.get('host')
                     self.out_dir = data.get('out')
+                    self.complete = data.get('complete') is True
+                    self.held = data.get('held') if isinstance(data.get('held'), list) else []
                 elif isinstance(data, dict) and 'sessions' in data:
                     self.summary = data
             if not isinstance(self.manifest, dict) or not self.out_dir:
@@ -2478,12 +2955,12 @@ class Remote:
 
     def fetch(self):
         """Pull sessions.json and the replay files that changed."""
-        os.makedirs(os.path.join(self.dir, 'replay'), exist_ok=True)
+        private_dir(os.path.join(self.dir, 'replay'))
         state = read_json(os.path.join(self.dir, 'state.json'), {}) or {}
         have = state.get('manifest') or {}
         want = ['sessions.json']
         for rid, sig in sorted(self.manifest.items()):
-            if not SAFE_ID.match(rid):
+            if not safe_id(rid):
                 continue
             if have.get(rid) != sig or not os.path.exists(os.path.join(self.dir, 'replay', rid + '.json')):
                 want.append('replay/' + rid + '.json')
@@ -2500,7 +2977,7 @@ class Remote:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
         timer = threading.Timer(max(5.0, self.left()), proc.kill)
         timer.start()
-        got = 0
+        got, came = 0, set()
         try:
             with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
                 for member in tar:
@@ -2511,16 +2988,15 @@ class Remote:
                         continue
                     if name == 'sessions.json':
                         dest = os.path.join(self.dir, 'sessions.json')
-                    elif name.startswith('replay/') and name.endswith('.json') and SAFE_ID.match(name[7:-5]):
+                    elif name.startswith('replay/') and name.endswith('.json') and safe_id(name[7:-5]):
                         dest = os.path.join(self.dir, 'replay', name[7:])
                     else:
                         continue
                     src = tar.extractfile(member)
                     if src is None:
                         continue
-                    with open(dest + '.tmp', 'wb') as fh:
-                        shutil.copyfileobj(src, fh)
-                    os.replace(dest + '.tmp', dest)
+                    copy_in(src, dest)
+                    came.add(name)
                     got += 1
             proc.wait()
         finally:
@@ -2538,7 +3014,11 @@ class Remote:
         if arrived < len(want):
             missing = len(want) - arrived
             say('remote %s: %d of %d files did not arrive' % (self.alias, missing, len(want)))
-        state = {'manifest': self.manifest, 'host': self.host, 'at': int(time.time() * 1000),
+        # What did not come is asked for again next time: until then its copy
+        # is the old one.
+        late = {n[7:-5] for n in want[1:] if n not in came}
+        self.partial = bool(proc.returncode) or 'sessions.json' not in came or bool(late)
+        state = {'manifest': {k: v for k, v in self.manifest.items() if k not in late}, 'host': self.host, 'at': int(time.time() * 1000),
                  'fetched': got}
         write_json(os.path.join(self.dir, 'state.json'), state)
         return got
@@ -2638,7 +3118,10 @@ def merge_remote(remote, out, local_ids, names=None):
     state = read_json(os.path.join(remote.dir, 'state.json'), {}) or {}
     data = read_json(os.path.join(remote.dir, 'sessions.json'), {}) or {}
     rows = [r for r in (data.get('sessions') or []) if isinstance(r, dict)
-            and isinstance(r.get('id'), str) and SAFE_ID.match(r['id']) and r['id'] not in local_ids]
+            and safe_id(r.get('id'))]
+    remote.has = remote.tools_of(data)
+    remote.ids = {str(x).lower() for x in [r['id'] for r in rows] + list(remote.manifest or ()) + remote.held}
+    rows = [r for r in rows if r['id'] not in local_ids]
     kept = []
     for row in rows:
         src = os.path.join(remote.dir, 'replay', row['id'] + '.json')
@@ -2653,12 +3136,15 @@ def merge_remote(remote, out, local_ids, names=None):
         except OSError:
             same = False
         if not same:
-            shutil.copy2(src, dest + '.tmp')
-            os.replace(dest + '.tmp', dest)
+            with open(src, 'rb') as fh:
+                copy_in(fh, dest)
+            os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
         row.setdefault('host', state.get('host') or remote.alias)
         row.setdefault('tool', 'claude')
         row.setdefault('account', 'default')
         name_remote_account(row, names)
+        # A machine out of reach keeps rows an older version wrote.
+        row['title'] = clip(row.get('title') or '', 90)
         kept.append(row)
     return kept, state
 
@@ -2691,16 +3177,23 @@ def main(argv):
             remotes.append(args.pop(0))
         elif arg == '--remote-timeout':
             budget = float(args.pop(0))
-    os.makedirs(os.path.join(out, 'replay'), exist_ok=True)
     began = time.time()
+    del UNREAD[:], REFUSED[:]
+    private_dir(os.path.join(out, 'replay'))
+    tighten(out, home)
 
     # Remotes run while this machine is indexed.
     pulls = []
-    config = read_json(os.path.join(out, 'config.json'), {}) or {}
+    config_path = os.path.join(out, 'config.json')
+    config = read_json(config_path)
+    # A config that cannot be read must not pass for one that names no machine.
+    config_ok = isinstance(config, dict) or not os.path.lexists(config_path)
+    config = config if isinstance(config, dict) else {}
     if not local_only:
         for alias in list(remotes) + list(config.get('remotes') or []):
-            if isinstance(alias, str) and re.match(r'^[A-Za-z0-9_.@-]+$', alias) and alias not in [
-                    p.alias for p in pulls]:
+            if not (isinstance(alias, str) and re.fullmatch(r'[A-Za-z0-9_.@-]+', alias) and alias.strip('.')):
+                config_ok = False
+            elif alias not in [p.alias for p in pulls]:
                 pulls.append(Remote(alias, out, os.path.abspath(__file__), budget))
         # A one-chat run ("Replay this chat") pulls nothing: waiting on a remote
         # held the replay up to the whole remote budget. Its rows still come
@@ -2711,27 +3204,65 @@ def main(argv):
 
     account_names = config.get('accounts') if isinstance(config.get('accounts'), dict) else {}
     cache_path = os.path.join(out, 'cache.json')
-    cache = read_json(cache_path, {}) or {}
+    cache = read_json(cache_path)
+    cache = cache if isinstance(cache, dict) else {}
+    for part in ('sessions', 'codexMeta', 'desktop', 'cwds', 'away'):
+        if not isinstance(cache.get(part), dict):
+            cache[part] = {}
+    cache['sessions'] = {k: v for k, v in cache['sessions'].items() if isinstance(v, dict)}
+    # Where chats came from last time, whichever version looked, and since when
+    # each such place has had none.
+    had = {source_of(key) for key, old in cache['sessions'].items() if old.get('summary')}
+    if isinstance(cache.get('had'), list):
+        had.update(name for name in cache['had'] if isinstance(name, str))
+    away = {name: at for name, at in cache['away'].items() if isinstance(at, (int, float))}
+    there = set()
     if cache.get('v') != VERSION:
         cache = {}
     desktop_used = load_desktop(home, cache.get('desktop'), account_names)
     seen = cache.get('sessions', {})
-    fresh, done, skipped, failed = {}, 0, 0, 0
+    fresh, done, skipped, failed, unwritten = {}, 0, 0, 0, 0
     notes = []
+    # Every chat whose source is there, whatever was made of it: one that reads
+    # as empty today (cut short, written in a new way) keeps its old replay.
+    present = set()
 
     def store(key, sig, result):
+        nonlocal unwritten
         replay, summary = result
         rid = summary['id']
+        if not safe_id(rid):
+            refuse_id(rid, key.partition(':')[0])
+            return
         path = os.path.join(out, 'replay', rid + '.json')
         try:
             write_json(path, replay)
         except OSError as err:
             # One locked replay must not cost the whole index; left out of
             # the cache, it is written again on the next run.
+            unwritten += 1
             say('replay %s not written: %s' % (rid, err))
             fresh[key] = {'sig': None, 'summary': summary}
             return
         fresh[key] = {'sig': sig, 'summary': summary}
+
+    def take(key, sig, compute):
+        """Index one chat; one bad chat must not stop the run."""
+        nonlocal done, failed
+        before = len(UNREAD)
+        try:
+            result = compute()
+        except Exception as err:
+            failed += 1
+            say('skip %s: %s' % (key, err))
+            return
+        if len(UNREAD) > before:
+            sig = None   # read in part: not remembered, so read again next time
+        if result is None:
+            fresh[key] = {'sig': sig, 'summary': None}
+            return
+        store(key, sig, result)
+        done += 1
 
     def reuse(key, sig, rid):
         old = seen.get(key)
@@ -2740,23 +3271,20 @@ def main(argv):
 
     for projects_dir, account in claude_homes(home, projects):
         tag = 'claude:' + os.path.normcase(os.path.realpath(projects_dir)) + '|'
-        try:
-            folders = sorted(os.listdir(projects_dir))
-        except OSError:
-            folders = []
-        for folder in folders:
+        for folder in names_in(projects_dir):
             project_dir = os.path.join(projects_dir, folder)
-            if not os.path.isdir(project_dir):
+            if not is_folder(project_dir):
                 continue
-            try:
-                names = os.listdir(project_dir)
-            except OSError:
-                continue
-            for name in names:
+            for name in names_in(project_dir):
                 if not name.endswith('.jsonl'):
                     continue
                 sid = name[:-6]
+                if not safe_id(sid):
+                    refuse_id(sid, 'claude')
+                    continue
+                present.add(sid.lower())
                 key = tag + folder + '/' + sid
+                there.add(source_of(key))
                 if only and sid != only:
                     if key in seen:
                         fresh[key] = seen[key]
@@ -2766,17 +3294,7 @@ def main(argv):
                     fresh[key] = seen[key]
                     skipped += 1
                     continue
-                try:
-                    result = index_session(project_dir, folder, sid, account)
-                except Exception as err:  # one bad chat must not stop the run
-                    failed += 1
-                    say('skip %s: %s' % (key, err))
-                    continue
-                if result is None:
-                    fresh[key] = {'sig': sig, 'summary': None}
-                    continue
-                store(key, sig, result)
-                done += 1
+                take(key, sig, lambda: index_session(project_dir, folder, sid, account))
 
     codex_chats = 0
     codex_meta = {}
@@ -2790,10 +3308,18 @@ def main(argv):
             say('skip codex home %s: %s' % (root, err))
             continue
         if db_error:
+            if db_error != 'missing':
+                UNREAD.append(root)   # chats known only there were not seen
             notes.append('%s: thread index unread (%s); used rollout headers' % (os.path.basename(root), db_error))
         tag = 'codex:' + real + '|'
+        if cx['items']:
+            # Codex may drop a chat from its list and keep what was said in it.
+            present.update(str(tid).lower() for tid in cx['items'])
+            there.add('codex-history:' + real)
         for root_id, members in chats.items():
+            present.add(root_id.lower())
             key = tag + root_id
+            there.add(source_of(key))
             if only and root_id != only:
                 if key in seen:
                     fresh[key] = seen[key]
@@ -2807,17 +3333,7 @@ def main(argv):
                 fresh[key] = seen[key]
                 skipped += 1
                 continue
-            try:
-                result = index_codex_chat(root_id, members, cx, parents, threads, metas, reviews)
-            except Exception as err:
-                failed += 1
-                say('skip %s: %s' % (key, err))
-                continue
-            if result is None:
-                fresh[key] = {'sig': sig, 'summary': None}
-                continue
-            store(key, sig, result)
-            done += 1
+            take(key, sig, lambda: index_codex_chat(root_id, members, cx, parents, threads, metas, reviews))
         codex_chats += len(chats)
         codex_meta[real] = cx.get('metaUsed') or {}
 
@@ -2831,6 +3347,8 @@ def main(argv):
             continue
         for key, sig, rid, compute in found:
             other_chats += 1
+            present.add(str(rid).lower())
+            there.add(source_of(key))
             if only and rid != only:
                 if key in seen:
                     fresh[key] = seen[key]
@@ -2839,24 +3357,14 @@ def main(argv):
                 fresh[key] = seen[key]
                 skipped += 1
                 continue
-            try:
-                result = compute()
-            except Exception as err:
-                failed += 1
-                say('skip %s: %s' % (key, err))
-                continue
-            if result is None:
-                fresh[key] = {'sig': sig, 'summary': None}
-                continue
-            store(key, sig, result)
-            done += 1
+            take(key, sig, compute)
 
     # Links between chats are read from the desktop's records on every run:
     # a chat's transcript may be unchanged while the chats around it are new.
     best = {}
     for v in fresh.values():
         s = v.get('summary')
-        if s and (s['id'] not in best or s['end'] > best[s['id']]['end']):
+        if s and safe_id(s['id']) and (s['id'] not in best or s['end'] > best[s['id']]['end']):
             best[s['id']] = s
     known = set(best)
     rows = []
@@ -2901,9 +3409,13 @@ def main(argv):
     # A row lists only the messages its own chat sent; the pane shows a tie on
     # both chats. (Copying it onto the receiver as well counted it twice.)
     by_id = {r['id']: r for r in rows}
-    local_count = len(rows)
     now = int(time.time() * 1000)
-    hosts = [{'name': HOST, 'ok': True, 'at': now, 'sessions': local_count}]
+    hosts = [{'name': HOST, 'ok': True, 'at': now, 'sessions': len(rows)}]
+    # A one-chat run adds to the last index and is no newer than it.
+    last = read_json(os.path.join(out, 'sessions.json')) if only else None
+    last = last if isinstance(last, dict) else {}
+    for part in ('sessions', 'hosts'):
+        last[part] = [x for x in last[part] if isinstance(x, dict)] if isinstance(last.get(part), list) else []
 
     remote_notes = []
     if pulls:
@@ -2911,7 +3423,6 @@ def main(argv):
         # Not pulled this run: each remote keeps the status its last pull left.
         before = {}
         if only:
-            last = read_json(os.path.join(out, 'sessions.json'), {}) or {}
             before = {h.get('via'): h for h in (last.get('hosts') or []) if isinstance(h, dict)}
         for pull in pulls:
             if only and (before.get(pull.alias) or {}).get('error'):
@@ -2946,6 +3457,18 @@ def main(argv):
                                  'indexed': (pull.summary or {}).get('indexed'),
                                  **({'error': pull.error} if pull.error else {})})
 
+    if only:
+        # The rest of the list as it was: after an update, or with no cache,
+        # this run knows only its own chat.
+        have = {r['id'] for r in rows}
+        for old in last.get('sessions') or []:
+            if safe_id(old.get('id')) and old['id'] not in have and all(
+                    isinstance(old.get(k) or 0, (int, float)) for k in ('start', 'end')):
+                rows.append({**old, 'title': clip(old.get('title') or '', 90)})
+        hosts[0]['sessions'] = sum(1 for r in rows if r.get('host', HOST) == HOST)
+        named = {pull.alias for pull in pulls}
+        hosts += [h for h in (last.get('hosts') or []) if isinstance(h, dict) and h.get('via') and h['via'] not in named]
+
     # A row keeps the folder name it was indexed with, here or on another
     # machine; naming it again from its replay's working folder lets a change
     # to project_of reach every row without indexing anything again.
@@ -2962,15 +3485,73 @@ def main(argv):
     link_work(rows, keep_refs=local_only)
 
     rows.sort(key=lambda r: r.get('start') or 0, reverse=True)
+
+    # Replays of chats that are gone go too, but only after a run that saw
+    # everything: whatever it missed would look deleted.
+    why = []
+    if projects:
+        why.append('only one projects folder was read')
+    if not config_ok:
+        why.append('config.json is not usable')
+    if UNREAD:
+        why.append('could not read %s' % ', '.join(sorted(set(UNREAD))[:3]))
+    if failed:
+        why.append('%d chats or folders failed' % failed)
+    if unwritten:
+        why.append('%d replays could not be written' % unwritten)
+    for pull in pulls:
+        had |= pull.had
+        there |= pull.has
+        if pull.error or pull.partial:
+            why.append('%s was not pulled in full' % pull.alias)
+        elif not pull.complete:
+            why.append('%s could not read all of its own chats' % pull.alias)
+    keep = {row['id'].lower() for row in rows} | present
+    for pull in pulls:
+        keep |= pull.ids
+    if local_only:
+        # Nothing was asked of the other machines: their chats stay.
+        copies = os.path.join(out, 'remote')
+        before = len(UNREAD)
+        keep.update(n[:-5].lower() for name in names_in(copies) for n in names_in(os.path.join(copies, name, 'replay')))
+        if len(UNREAD) > before:
+            why.append('could not read the copies from other machines')
+    elif not only:
+        asked = tuple('remote:%s|' % pull.alias for pull in pulls)
+        had = {name for name in had | set(away) if not name.startswith('remote:') or name.startswith(asked)}
+    # A place that had chats and has none is given a day, counted from the
+    # first run that could read everything else.
+    looked = had if not local_only else {name for name in had if not name.startswith('remote:')}
+    since = {name: away[name] for name in away if name not in there and away[name] <= now}
+    if not only and not why:
+        since = {name: since.get(name, now) for name in looked - there}
+    why += ['all chats of %s went at once' % name for name in sorted(looked & set(since))
+            if now - since[name] < AWAY_MS]
+    folder = own_folder(out, 'replay')
+    kept = drop_replays(folder, keep, began, count_only=True) if folder and why and not only else 0
+    kept = '%d replays of chats no longer found were kept: %s' % (kept, '; '.join(why)) if kept else ''
+    if kept:
+        notes.insert(0, kept)
+
     index = {
         'v': VERSION,
-        'generatedAt': now,
+        'generatedAt': now if not only else last.get('generatedAt') or 0,
         'sessions': rows,
         'hosts': hosts,
     }
+    if only and (last.get('v') != VERSION or last.get('partial')):
+        # No full run of this version is behind it: the pane queues one.
+        index['partial'] = True
+    if kept or only and last.get('kept'):
+        index['kept'] = clip(kept or last['kept'], 200)   # the pane says so
     write_json(os.path.join(out, 'sessions.json'), index)
     write_json(cache_path, {'v': VERSION, 'sessions': fresh, 'codexMeta': codex_meta,
-                            'desktop': desktop_used, 'cwds': cwd_used})
+                            'desktop': desktop_used, 'cwds': cwd_used,
+                            'away': since, 'had': sorted(had | there)})
+    removed = 0 if only or why else prune(out, keep, pulls, local_only, began)
+    if REFUSED:
+        notes.append('%d chats left out for an unsafe id' % len(REFUSED))
+
     if emit_manifest:
         manifest = {}
         for row in rows:
@@ -2979,7 +3560,9 @@ def main(argv):
             except OSError:
                 continue
             manifest[row['id']] = [int(st.st_mtime), st.st_size]
-        print(json.dumps({'manifest': manifest, 'host': HOST, 'out': os.path.abspath(out)},
+        print(json.dumps({'manifest': manifest, 'host': HOST, 'out': os.path.abspath(out),
+                          'complete': not only and not why,
+                          'held': sorted(present - {row['id'].lower() for row in rows})},
                          separators=(',', ':')))
 
     def count(field):
@@ -2997,7 +3580,7 @@ def main(argv):
                'continued': sum(1 for r in rows if r.get('cont')),
                'acrossAccounts': sum(1 for r in rows if r.get('contAccount')),
                'inSections': sum(1 for r in rows if r.get('section')),
-               'failed': failed, 'seconds': round(time.time() - began, 1),
+               'failed': failed, 'removed': removed, 'seconds': round(time.time() - began, 1),
                'byTool': count('tool'), 'byHost': count('host'), 'byAccount': count('account'),
                'codexChats': codex_chats}
     if remote_notes:
