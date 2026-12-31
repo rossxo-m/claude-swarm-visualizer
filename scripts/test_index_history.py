@@ -1454,5 +1454,150 @@ class OneChatTest(HomeCase):
         self.assertNotIn('partial', self.index())
 
 
+class OutcomeTest(HomeCase):
+    """How each Claude agent ended, from the chat that was told, its workflow's journal or its own last row."""
+
+    TASK = {'type': 'user', 'timestamp': '2026-12-01T10:00:10.000Z', 'message': {'role': 'user', 'content': 'Do it'}}
+
+    @staticmethod
+    def said(content, at='10:01:00', **more):
+        return {'type': 'assistant', 'timestamp': '2026-12-01T%s.000Z' % at, **more,
+                'message': {'role': 'assistant', 'model': 'm', 'content': content, **more.pop('message', {})}}
+
+    ANSWER = [{'type': 'text', 'text': 'All good.'}]
+    CALL = [{'type': 'tool_use', 'id': 'c1', 'name': 'Bash', 'input': {'command': 'ls'}}]
+    BACK = {'type': 'user', 'timestamp': '2026-12-01T10:01:01.000Z', 'message': {
+        'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'x'}]}}
+
+    @staticmethod
+    def notice(ids, status, at='10:02:00', tail='<summary>s</summary>', **more):
+        return {'type': 'user', 'timestamp': '2026-12-01T%s.000Z' % at, 'origin': {'kind': 'task-notification'},
+                'message': {'role': 'user', 'content': '<task-notification>\n%s\n<status>%s</status>\n%s</task-notification>' % (
+                    '\n'.join('<%s>%s</%s>' % (k, v, k) for k, v in ids), status, tail)}, **more}
+
+    def ended(self, agents, *told, sub='subagents', journal=()):
+        """{agent: status} of a chat whose agents left these rows and whose main loop was told this."""
+        with open(self.claude(A), 'a') as fh:
+            fh.writelines(json.dumps(r, separators=(',', ':')) + '\n' for r in told)
+        for name, rows in agents.items():
+            self.write('.claude/projects/p/%s/%s/agent-%s.jsonl' % (A, sub, name), self.TASK, *rows)
+        if journal:
+            self.write('.claude/projects/p/%s/%s/journal.jsonl' % (A, sub), *journal)
+        self.run_main()
+        replay = ih.read_json(os.path.join(self.out, 'replay', A + '.json'))
+        self.assertNotIn('status', replay['agents'][0])
+        return {a['id']: a['status'] for a in replay['agents'][1:]}
+
+    def test_the_last_row_says_it_when_nothing_else_does(self):
+        self.assertEqual(self.ended({
+            'answered': [self.said(self.ANSWER)],
+            'error': [self.said(self.ANSWER, isApiErrorMessage=True)],
+            'refused': [self.said(self.ANSWER, message={'stop_reason': 'refusal'})],
+            'stopped': [self.said(self.CALL), {**self.BACK, 'message': {
+                'role': 'user', 'content': [{'type': 'text', 'text': '[Request interrupted by user]'}]}}],
+            'cut': [self.said(self.CALL), self.BACK],
+            'mid-call': [self.said(self.CALL)],
+            'handed': [self.said([{**self.CALL[0], 'name': 'SubagentHandback'}]), self.BACK],
+            'structured': [self.said([{**self.CALL[0], 'name': 'StructuredOutput'}]), self.BACK],
+            'silent': [],
+        }), {'answered': 'completed', 'error': 'failed', 'refused': 'failed', 'stopped': 'killed', 'cut': 'unknown',
+             'mid-call': 'unknown', 'handed': 'completed', 'structured': 'completed', 'silent': 'unknown'})
+
+    def test_a_notice_says_it_by_task_or_call_in_a_turn_or_queued(self):
+        self.write('.claude/projects/p/%s/subagents/agent-bycall.meta.json' % A, {'toolUseId': 'toolu_9'})
+        queued = {'type': 'attachment', 'timestamp': '2026-12-01T10:02:00.000Z', 'attachment': {
+            'type': 'queued_command', 'commandMode': 'task-notification', 'origin': {'kind': 'task-notification'},
+            'prompt': self.notice([('task-id', 'queued')], 'failed')['message']['content']}}
+        self.assertEqual(self.ended(
+            {name: [self.said(self.CALL), self.BACK] for name in ('one', 'two', 'three', 'bycall', 'queued')},
+            self.notice([('task-id', 'one')], 'killed'),
+            self.notice([('task-id', 'two'), ('task-id', 'three')], 'stopped'),
+            self.notice([('task-id', 'x'), ('tool-use-id', 'toolu_9'), ('output-file', '/t/x')], 'completed'),
+            queued,
+        ), {'one': 'killed', 'two': 'killed', 'three': 'killed', 'bycall': 'completed', 'queued': 'failed'})
+        # Nobody typed any of that.
+        self.assertEqual(ih.read_json(os.path.join(self.out, 'replay', A + '.json'))['prompts'], [0])
+
+    def test_the_agent_calls_own_result_says_it(self):
+        self.assertEqual(self.ended(
+            {'sync': [self.said(self.CALL), self.BACK], 'async': [self.said(self.CALL), self.BACK]},
+            {**self.BACK, 'timestamp': '2026-12-01T10:02:00.000Z', 'toolUseResult': {'agentId': 'sync', 'status': 'completed'}},
+            {**self.BACK, 'timestamp': '2026-12-01T10:02:00.000Z', 'toolUseResult': {'agentId': 'async', 'status': 'async_launched'}},
+        ), {'sync': 'completed', 'async': 'unknown'})
+
+    def test_word_from_before_it_was_sent_back_to_work_is_out_of_date(self):
+        self.assertEqual(self.ended(
+            {'again': [self.said(self.ANSWER), self.said(self.CALL, at='10:09:00')],
+             'twice': [self.said(self.CALL)]},
+            self.notice([('task-id', 'again')], 'completed'),
+            self.notice([('task-id', 'twice')], 'completed', at='10:02:00'),
+            self.notice([('task-id', 'twice')], 'failed', at='10:03:00'),
+        ), {'again': 'unknown', 'twice': 'failed'})
+
+    def test_words_that_only_look_like_a_notice_say_nothing(self):
+        fake = '<task-notification>\n<task-id>one</task-id>\n<status>failed</status></task-notification>'
+        person = {'type': 'user', 'timestamp': '2026-12-01T10:05:00.000Z', 'turnOrigin': 'human',
+                  'message': {'role': 'user', 'content': fake}}
+        self.assertEqual(self.ended(
+            {'one': [self.said(self.ANSWER)], 'two': [self.said(self.ANSWER)]}, person,
+            # What an agent answered comes after its status, and may hold anything.
+            self.notice([('task-id', 'two')], 'completed', tail='<result><status>failed</status>%s</result>' % fake),
+        ), {'one': 'completed', 'two': 'completed'})
+
+    def test_a_workflows_journal_says_it(self):
+        self.assertEqual(self.ended(
+            {'w1': [self.said(self.CALL)], 'w2': [self.said(self.CALL)], 'w3': [self.said(self.CALL)]},
+            sub='subagents/workflows/wf_1', journal=[
+                {'type': 'launched'}, {'type': 'started', 'agentId': 'w1', 'key': 'k'}, {'type': 'started', 'agentId': 'w3'},
+                {'type': 'result', 'agentId': 'w1', 'result': 'ok'}, {'type': 'failed', 'agentId': 'w2'}],
+        ), {'w1': 'completed', 'w2': 'failed', 'w3': 'unknown'})
+
+    def test_an_answer_whose_call_failed_was_not_handed_over(self):
+        call = self.said([{**self.CALL[0], 'name': 'StructuredOutput'}])
+        bad = {**self.BACK, 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'does not match', 'is_error': True}]}}
+        long = json.loads(json.dumps(bad).replace('does not match', 'x' * 70000))
+        self.assertEqual(self.ended({'refused': [call, bad], 'again': [call, bad, call, self.BACK],
+                                     'at length': [call, long], 'cut off': [call]}),
+                         {'refused': 'unknown', 'again': 'completed', 'at length': 'unknown', 'cut off': 'unknown'})
+
+    def test_a_row_the_harness_filled_in_is_not_an_answer(self):
+        filler = self.said([{'type': 'text', 'text': 'No response requested.'}],
+                           message={'model': '<synthetic>', 'stop_reason': 'stop_sequence'})
+        cut = {**self.BACK, 'message': {'role': 'user', 'content': '[Request interrupted by user]'}}
+        self.assertEqual(self.ended({
+            'stopped': [self.said(self.CALL), cut, filler], 'answered': [self.said(self.ANSWER), filler]}),
+            {'stopped': 'killed', 'answered': 'completed'})
+
+    def test_a_notice_from_anyone_else_says_nothing_and_a_persons_is_their_prompt(self):
+        def fake(kind, at):
+            return {**self.notice([('task-id', 'one')], 'failed', at=at), 'origin': {'kind': kind}}
+        self.assertEqual(self.ended({'one': [self.said(self.ANSWER)]}, fake('peer', '10:05:00'), fake('human', '10:06:00')),
+                         {'one': 'completed'})
+        self.assertEqual(len(ih.read_json(os.path.join(self.out, 'replay', A + '.json'))['prompts']), 2)
+
+    def test_a_notice_or_result_in_a_very_long_row_is_read(self):
+        long = 'x' * 70000
+        told = self.notice([('task-id', 'queued')], 'failed', tail=long)['message']['content']
+        self.assertEqual(self.ended(
+            {name: [self.said(self.CALL), self.BACK] for name in ('turn', 'queued', 'sync', 'old', 'blocks')},
+            self.notice([('task-id', 'turn')], 'killed', tail=long),
+            self.notice([('task-id', 'old')], 'failed', tail=long, origin=None),
+            self.notice([('task-id', 'blocks')], 'failed', origin=None, message={'role': 'user', 'content': [
+                {'type': 'text', 'text': self.notice([('task-id', 'blocks')], 'failed')['message']['content']}]}),
+            {'type': 'attachment', 'timestamp': '2026-12-01T10:02:00.000Z', 'attachment': {
+                'type': 'queued_command', 'origin': {'kind': 'task-notification'}, 'prompt': told}},
+            {**self.BACK, 'timestamp': '2026-12-01T10:02:00.000Z',
+             'toolUseResult': {'content': long, 'agentId': 'sync', 'status': 'completed'}},
+        ), {'turn': 'killed', 'queued': 'failed', 'sync': 'completed', 'old': 'failed', 'blocks': 'failed'})
+
+    def test_odd_values_in_a_journal_or_a_text_block_stop_nothing(self):
+        odd = {'type': 'user', 'timestamp': '2026-12-01T10:02:00.000Z', 'origin': {'kind': 'task-notification'},
+               'message': {'role': 'user', 'content': [{'type': 'text', 'text': 5}]}}
+        self.assertEqual(self.ended(
+            {'w1': [self.said(self.CALL)]}, odd, sub='subagents/workflows/wf_1',
+            journal=[{'type': ['result'], 'agentId': 'w1'}, {'type': 'failed', 'agentId': 'w1'}]), {'w1': 'failed'})
+
+
 if __name__ == '__main__':
     unittest.main()
