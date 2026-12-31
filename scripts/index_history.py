@@ -1136,10 +1136,11 @@ def note_end(info, rid, t, word):
         ends[rid] = (t, status)
 
 
-def note_notices(info, text, t):
-    for m in NOTICE_RE.finditer(text):
-        for rid in NOTICE_ID_RE.findall(m.group(1)):
-            note_end(info, rid, t, m.group(3))
+def note_notice(info, text, t):
+    # Only the row's first notice: a later one is a quote inside an answer.
+    m = NOTICE_RE.match(text, max(0, text.find('<task-notification>')))
+    for rid in NOTICE_ID_RE.findall(m.group(1)) if m else ():
+        note_end(info, rid, t, m.group(3))
 
 
 def row_says(agent, is_assistant, rec, content):
@@ -1288,7 +1289,7 @@ def scan_file(path, default_agent, agents, events, owners, spawns, info):
                             text = block.get('text') or ''
                 if not human and '<task-notification>' in text and (
                         text.startswith('<task-notification>') or origin_kind(rec) == 'task-notification'):
-                    note_notices(info, text, t)
+                    note_notice(info, text, t)
                 back = rec.get('toolUseResult')
                 if isinstance(back, dict):
                     note_end(info, back.get('agentId'), t, back.get('status'))
@@ -1378,7 +1379,7 @@ def queued_message(raw, default_agent, info):
     text = att.get('prompt')
     kind = origin_kind(att)
     if kind == 'task-notification' and isinstance(text, str):
-        note_notices(info, text, t if t is not None else ts_ms(rec.get('timestamp') or ''))
+        note_notice(info, text, t if t is not None else ts_ms(rec.get('timestamp') or ''))
         return
     if default_agent != 'main':
         return
